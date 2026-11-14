@@ -85,6 +85,10 @@ declare interface WalletService {
   watchOnly: boolean;
   _getTxNonce: number;
   _getNameNonce: number;
+  _txsSignature: string | null;
+  _loggedHiddenNames: Set<string>;
+  _lastSkipped: string[];
+  _reconciledNames: Set<string>;
   forceStopRescan: boolean;
   nodeService: any;
 }
@@ -106,6 +110,10 @@ class WalletService extends GenericService {
     this.forceStopRescan = false;
     this._getTxNonce = 0;
     this._getNameNonce = 0;
+    this._txsSignature = null;
+    this._loggedHiddenNames = new Set();
+    this._lastSkipped = [];
+    this._reconciledNames = new Set();
     this.nodeService = nodeService;
   }
 
@@ -124,7 +132,9 @@ class WalletService extends GenericService {
     this.locked = false;
     await wallet.lock();
     this.emit("unlocked", this.selectedID);
-    this.checkForRescan();
+    this.checkForRescan().catch((e) =>
+      console.error("checkForRescan failed:", e)
+    );
   };
 
   getState = async () => {
@@ -149,7 +159,20 @@ class WalletService extends GenericService {
     return wallet.getJSON(false, balance);
   };
 
+  // Pure UI notification, and getState reads wdb.getTip(), which THROWS when
+  // the tip record is missing — exactly what resetWallet's wdb.wipe() leaves
+  // behind. Awaiting this in sync code turned a cosmetic failure into a
+  // latched rescanning flag that stopped the wallet syncing for the rest of
+  // the worker's life. Nothing here is worth failing a caller over.
   pushState = async () => {
+    try {
+      await this._pushState();
+    } catch (e) {
+      console.error("Failed to push wallet state:", e);
+    }
+  };
+
+  _pushState = async () => {
     const walletState = await this.getState();
     await pushMessage({
       type: WalletActionType.SET_WALLET_STATE,
@@ -171,10 +194,17 @@ class WalletService extends GenericService {
   selectWallet = async (id: string) => {
     const walletIDs = await this.getWalletIDs();
     const accountNames = await this.getAccountNames(id);
+    // depth -1 means "whatever hsd considers current" (receiveDepth - 1).
+    // This used to pass depth: 0, which pins the answer to receive index 0 —
+    // a different address from the one the popup shows via fetchReceiveAddress,
+    // which sends no depth at all. The same redux field then held two different
+    // answers depending on which path last wrote it, so the receive address
+    // appeared to flip back and forth. WalletMenu still asks for depth 0 on
+    // purpose, for a stable per-wallet avatar, and keeps it in local state.
     const walletOptions = {
       id: id,
       accountName: "default",
-      depth: 0,
+      depth: -1,
     };
 
     if (!walletIDs.includes(id)) {
@@ -478,7 +508,7 @@ class WalletService extends GenericService {
     const walletOptions = {
       id: this.selectedID,
       accountName,
-      depth: 0,
+      depth: -1,
     };
 
     if (!accountNames.includes(accountName)) {
@@ -615,7 +645,17 @@ class WalletService extends GenericService {
 
     let txs = await wallet.getHistory("default");
 
-    if (txs.length === this.transactions?.length) {
+    // The cache used to be reused whenever the tx COUNT matched, which is not
+    // the same question. A tx confirming leaves the count untouched while its
+    // height, and everything the UI renders from it, changes — so a pending
+    // send or finalize stayed "pending" in the list until something else
+    // happened to move the count. Key on the hashes and heights instead.
+    const signature = [
+      walletId,
+      ...txs.map((tx: any) => `${tx.hash.toString("hex")}:${tx.height}`).sort(),
+    ].join(",");
+
+    if (this.transactions && this._txsSignature === signature) {
       return this.transactions;
     }
 
@@ -656,6 +696,7 @@ class WalletService extends GenericService {
     }
 
     this.transactions = transactions;
+    this._txsSignature = signature;
     this.pushShakeMessage("");
     return this.transactions;
   };
@@ -720,6 +761,68 @@ class WalletService extends GenericService {
     };
   };
 
+  // Last resort for a name whose local namestate has drifted out of date.
+  //
+  // hsd keeps a name's state only from the covenant transactions the wallet
+  // itself indexed, and txdb.insert updates it only when the transaction is
+  // confirmed AND no undo record already exists for that hash. Miss that
+  // window once and the record sticks at whatever it last said, while the
+  // transaction still lands in history — the name then shows in Activity and
+  // vanishes from Domains. Worse, the transaction is now in history, so every
+  // later sync skips it at the `wtx.height > 0` check and never reconsiders.
+  // Nothing in the covenant replay path can recover from that.
+  //
+  // The node has the real answer, and the Domain detail page already trusts
+  // it for exactly this reason. Adopt it only when the node's owner outpoint
+  // is a coin THIS wallet holds — that is proof of ownership on its own, and
+  // it is the one case where overwriting the local record cannot invent an
+  // ownership the wallet does not have.
+  _reconcileNameFromNode = async (
+    wallet: any,
+    walletId: string,
+    name: string
+  ): Promise<{ns: any; coin: any} | null> => {
+    if (!name) return null;
+
+    // One node call per hidden name per sync. A wallet that has lost auctions
+    // keeps namestate for every one of them, and those never become ours.
+    const key = `${walletId}:${name}`;
+
+    if (this._reconciledNames.has(key)) return null;
+
+    this._reconciledNames.add(key);
+
+    try {
+      const res = await this.exec("node", "getNameInfo", name);
+      const info = res?.result?.info;
+
+      if (!info) return null;
+
+      const ns = new NameState().fromJSON(info);
+
+      if (ns.isNull() || !ns.owner || ns.owner.isNull()) return null;
+
+      const coin = await wallet.getCoin(ns.owner.hash, ns.owner.index);
+
+      if (!coin) return null;
+
+      const b = wallet.txdb.bucket.batch();
+      b.put(layout.A.encode(ns.nameHash), ns.encode());
+      await b.write();
+
+      console.warn(
+        `Adopted the node's namestate for "${name}": the local owner was ` +
+          `stale, and the node's owner ${ns.owner.hash.toString("hex")}:` +
+          `${ns.owner.index} is a coin this wallet holds.`
+      );
+
+      return {ns, coin};
+    } catch (e) {
+      console.error(`Could not reconcile "${name}" against the node:`, e);
+      return null;
+    }
+  };
+
   getDomainNames = async (opts?: {id?: string; nonce: number}) => {
     const {id} = opts || {};
     const walletId = id || this.selectedID;
@@ -776,17 +879,54 @@ class WalletService extends GenericService {
     }
 
     for (let i = 0; i < domains.length; i++) {
-      const domain = domains[i];
-      const {owner} = domain;
-      const state = domain.state(latestBlock?.height, this.network);
-
-      const coin = await wallet.getCoin(owner.hash, owner.index);
+      let domain = domains[i];
+      let owner = domain.owner;
+      let state = domain.state(latestBlock?.height, this.network);
+      let coin = await wallet.getCoin(owner.hash, owner.index);
 
       if (!coin) {
+        const reconciled = await this._reconcileNameFromNode(
+          wallet,
+          walletId,
+          domain.name?.toString("ascii")
+        );
+
+        if (reconciled) {
+          domain = reconciled.ns;
+          owner = domain.owner;
+          coin = reconciled.coin;
+          state = domain.state(latestBlock?.height, this.network);
+        }
+      }
+
+      // Both of these drop a name the wallet tracks. Say which one and why:
+      // without it a name silently missing from this tab is indistinguishable
+      // from a name the wallet never knew about. Once per name per worker —
+      // this runs after every sync, and a wallet that has lost auctions keeps
+      // namestate for every one of them.
+      const label = domain.name?.toString("ascii");
+
+      if (!coin) {
+        if (!this._loggedHiddenNames.has(`${walletId}:nocoin:${label}`)) {
+          this._loggedHiddenNames.add(`${walletId}:nocoin:${label}`);
+          console.warn(
+            `Hiding "${label}": owner coin ${owner.hash?.toString("hex")}:` +
+              `${owner.index} is not in this wallet. Expected for a name we ` +
+              `bid on and lost or transferred away; otherwise a covenant TX ` +
+              `is missing from the local index.`
+          );
+        }
         continue;
       }
 
       if (state !== 4) {
+        if (!this._loggedHiddenNames.has(`${walletId}:state:${label}`)) {
+          this._loggedHiddenNames.add(`${walletId}:state:${label}`);
+          console.warn(
+            `Hiding "${label}": local namestate is ${state}, not CLOSED, at ` +
+              `height ${latestBlock?.height}.`
+          );
+        }
         continue;
       }
 
@@ -930,7 +1070,9 @@ class WalletService extends GenericService {
     await this.unlockWallet(options.passphrase);
 
     // Trigger blockchain scan to discover transactions
-    this.checkForRescan();
+    this.checkForRescan().catch((e) =>
+      console.error("checkForRescan failed:", e)
+    );
 
     return wallet.getJSON(false, balance);
   };
@@ -1921,6 +2063,91 @@ class WalletService extends GenericService {
     });
   };
 
+  // hsd derives a name's state purely from the covenant txs the wallet has
+  // seen, and connectNames asserts when the next covenant does not follow from
+  // the state it already holds: an incoming FINALIZE on a name we already track
+  // asserts ns.transfer !== 0, a TRANSFER asserts ns.transfer === 0, a REVOKE
+  // asserts ns.revoked === 0. An assert there rejects the whole _addTX, so one
+  // disagreement costs the entire transaction, not just its namestate.
+  //
+  // The wallet can disagree for reasons that are not its fault. Catch-up is an
+  // address scan, and /tx/address only indexes a tx under the addresses in its
+  // inputs and outputs — an incoming TRANSFER names us inside the covenant and
+  // pays the sender's own address, so it is invisible to the scan even though
+  // hsd needs it to set ns.transfer before the matching FINALIZE will connect.
+  // addNameState also overwrites the local record with the node's view before
+  // every name action, which can drop a transfer the wallet had recorded.
+  //
+  // Dropping the local record lets hsd rebuild it from the covenant itself
+  // (the ns.isNull() branch of each case reconstructs name, start, flags,
+  // claimed and renewals from the covenant items). The undo record goes with
+  // it, because it doubles as "already processed this tx" in txdb.insert.
+  // Deliberately limited to FINALIZE outputs paying an address we hold.
+  // FINALIZE is one of the few covenants connectNames can rebuild from
+  // nothing: its null-state branch reads the name, start height, flags,
+  // claimed count and renewals straight out of the covenant items, then takes
+  // ownership of the output. REVEAL, REGISTER, UPDATE, RENEW, TRANSFER and
+  // REVOKE all `break` on a null namestate (txdb.js 1994-2158), so clearing
+  // the record for one of those would not repair anything — it would delete a
+  // name the wallet owns and leave hsd no way to put it back.
+  _resetLocalNameState = async (
+    wallet: any,
+    tx: any
+  ): Promise<{nameHash: Buffer; raw: Buffer}[]> => {
+    const cleared: {nameHash: Buffer; raw: Buffer}[] = [];
+    const b = wallet.txdb.bucket.batch();
+
+    for (const output of tx.outputs) {
+      const {covenant} = output;
+
+      if (covenant.type !== types.FINALIZE) continue;
+
+      // No path means the name is leaving us; there is nothing to rebuild.
+      if (!(await wallet.txdb.getPath(output))) continue;
+
+      const nameHash = covenant.getHash(0);
+      const raw = await wallet.txdb.bucket.get(layout.A.encode(nameHash));
+
+      if (!raw) continue;
+
+      // The exact precondition of the assert this repairs. An ERR_ASSERTION
+      // can come from anywhere inside the insert — ChainEntry's own asserts,
+      // txdb's assert(path), a TRANSFER or REVOKE output sharing the tx — so
+      // the error code alone is not evidence that THIS record is the problem.
+      // Only a tracked name whose local state says "no transfer in progress"
+      // can trip assert(ns.transfer !== 0) on an incoming FINALIZE.
+      if (NameState.decode(raw).transfer !== 0) continue;
+
+      b.del(layout.A.encode(nameHash));
+      cleared.push({nameHash, raw});
+    }
+
+    if (!cleared.length) return cleared;
+
+    // The undo record doubles as "already connected this tx" in txdb.insert,
+    // so it has to go with the namestate or connectNames is skipped entirely.
+    b.del(layout.U.encode(tx.hash()));
+    await b.write();
+
+    return cleared;
+  };
+
+  // If the retry fails anyway, the diagnosis was wrong and the records go
+  // back. Losing a name's local state is worse than failing to insert one
+  // transaction, which a later sync can still retry.
+  _restoreLocalNameState = async (
+    wallet: any,
+    saved: {nameHash: Buffer; raw: Buffer}[]
+  ) => {
+    const b = wallet.txdb.bucket.batch();
+
+    for (const {nameHash, raw} of saved) {
+      b.put(layout.A.encode(nameHash), raw);
+    }
+
+    await b.write();
+  };
+
   insertTransactions = async (transactions: any[]) => {
     transactions = transactions.sort((a, b) => {
       if (a.height > b.height) return 1;
@@ -1946,7 +2173,14 @@ class WalletService extends GenericService {
     // letting a tx that can never be inserted (e.g. a covenant whose parent
     // coin is unconfirmed in this wallet) wedge the whole sync in an endless
     // back-up-and-retry loop.
+    // Pinned once. this.selectedID can change under a scan if the user
+    // switches wallets, which would point the repair at a wallet that never
+    // saw the failure.
+    const walletId = this.selectedID;
     const attempts: {[index: number]: number} = {};
+    const repaired: {[index: number]: boolean} = {};
+    const reverts: {[index: number]: {nameHash: Buffer; raw: Buffer}[]} = {};
+    const skipped = new Set<string>();
     const MAX_TX_ATTEMPTS = 25;
     for (let i = 0; i < transactions.length; i++) {
       if (this.forceStopRescan) {
@@ -1958,7 +2192,7 @@ class WalletService extends GenericService {
       const unlock = await this.wdb.txLock.lock();
       try {
         const tx = mapOneTx(transactions[i]);
-        const wallet = await this.wdb.get(this.selectedID);
+        const wallet = await this.wdb.get(walletId);
         const wtx = await wallet.getTX(
           Buffer.from(transactions[i].hash, "hex")
         );
@@ -2009,7 +2243,71 @@ class WalletService extends GenericService {
         }
 
         await this.wdb._addTX(tx, entry);
+
+        // A later index can back up over this one; if it lands the second
+        // time it is no longer a casualty, and a successful insert means the
+        // reset was right, so there is nothing to roll back.
+        skipped.delete(transactions[i].hash);
+        delete reverts[i];
       } catch (e) {
+        // A namestate disagreement is deterministic: backing up and retrying
+        // replays it unchanged until the attempt cap drops the transaction for
+        // good. Clear the stale local namestate once and retry the same index
+        // so hsd can rebuild it from this tx's own covenant.
+        // Only an hsd assertion means "your namestate disagrees with this
+        // covenant". A network blip on getBlockEntry, a failed DB read or a
+        // dropped push are all transient and must take the ordinary backoff,
+        // or the repair would delete name records over a flaky connection.
+        if (!repaired[i] && (e as any)?.code === "ERR_ASSERTION") {
+          repaired[i] = true;
+
+          try {
+            const wallet = await this.wdb.get(walletId);
+            const cleared = await this._resetLocalNameState(
+              wallet,
+              mapOneTx(transactions[i])
+            );
+
+            if (cleared.length) {
+              reverts[i] = cleared;
+              console.warn(
+                `Reset local namestate for ` +
+                  `${cleared
+                    .map((c) => c.nameHash.toString("hex"))
+                    .join(", ")} after TX ${transactions[i]?.hash} failed ` +
+                  `to insert; retrying.`,
+                e
+              );
+              i -= 1;
+              continue;
+            }
+          } catch (repairErr) {
+            console.error("Namestate repair failed:", repairErr);
+          }
+        } else if (reverts[i]) {
+          // The retry after a reset failed too, so the reset did not explain
+          // this failure. Put the records back before falling through to the
+          // ordinary backoff.
+          const toRestore = reverts[i];
+          delete reverts[i];
+
+          try {
+            await this._restoreLocalNameState(
+              await this.wdb.get(walletId),
+              toRestore
+            );
+            console.warn(
+              `Restored local namestate for ` +
+                `${toRestore
+                  .map((c) => c.nameHash.toString("hex"))
+                  .join(", ")}: resetting it did not fix TX ` +
+                `${transactions[i]?.hash}.`
+            );
+          } catch (restoreErr) {
+            console.error("Namestate restore failed:", restoreErr);
+          }
+        }
+
         attempts[i] = (attempts[i] || 0) + 1;
 
         await new Promise((r) => setTimeout(r, 10));
@@ -2022,14 +2320,32 @@ class WalletService extends GenericService {
               `${attempts[i]} attempts:`,
             e
           );
+          skipped.add(transactions[i]?.hash);
           continue;
         }
 
-        i = Math.max(i - 2, 0);
+        // -1, not 0: the loop's own i++ runs after this, so clamping at 0 made
+        // a failure at index 0 step forward to 1 instead of retrying. That tx
+        // got a single attempt, never reached the cap, and was never recorded
+        // as skipped.
+        i = Math.max(i - 2, -1);
       } finally {
         await unlock();
       }
     }
+
+    // A skipped transaction leaves the wallet quietly wrong — a missing name,
+    // a missing balance. Hand it back rather than pushing a message here:
+    // fullRescan clears the shake message immediately afterwards, and
+    // checkForRescan then writes "I am synchonized" over anything left.
+    if (skipped.size) {
+      console.error(
+        `Sync skipped ${skipped.size} transaction(s): ` +
+          `${[...skipped].join(", ")}`
+      );
+    }
+
+    return [...skipped];
   };
 
   hasAddress = async (address: string): Promise<boolean> => {
@@ -2294,49 +2610,107 @@ class WalletService extends GenericService {
   };
 
   stopRescan = async () => {
+    // Only arm the abort flag if there is something to abort. Setting it while
+    // idle left it latched, and the next sync to start read it and stopped
+    // immediately.
+    if (!this.rescanning) return;
+
+    // Only arm the flag. Clearing rescanning here reopened the guard while
+    // the scan was still inside a long address query, letting a second scan
+    // start alongside it; the running scan's own finally owns that flag.
     this.forceStopRescan = true;
-    this.rescanning = false;
-    this.pushState();
+    await this.pushState();
   };
 
-  fullRescan = async (start = 0) => {
-    this.rescanning = true;
-    this.pushState();
+  // Also reachable directly over MessageTypes.FULL_RESCAN, not only through
+  // checkForRescan — hence the try/finally here as well. Without it a throw
+  // from that entry point left rescanning latched true, and the guard at the
+  // top of checkForRescan then declined every later sync.
+  // The scan itself. The rescanning flag is owned by whoever called this, so
+  // the two entry points cannot drop it under one another: checkForRescan
+  // used to set it, call a fullRescan that set it again and cleared it in its
+  // own finally, leaving the outer function running with the guard open.
+  _runFullRescan = async (start: number): Promise<string[]> => {
+    // Consume any stale stop request. shouldContinue only reads this at its
+    // check points, so a stop arriving while idle, or during a scan that
+    // finds nothing, was never consumed and aborted the NEXT scan instead.
+    this.forceStopRescan = false;
+
+    // A scan can change what is true about any name, so let the node be
+    // consulted again, and let a name that is still hidden say so again.
+    this._reconciledNames.clear();
+    this._loggedHiddenNames.clear();
+
+    // Pinned, so switching wallets mid-scan cannot stamp the new wallet as
+    // synced to tip on the strength of a scan of the old one.
+    const walletId = this.selectedID;
+
     await this.pushShakeMessage("Start rescanning...");
     const latestBlockEnd = await this.exec("node", "getLatestBlock");
 
     const changeTXs = await this.getAllChangeTXs(start, latestBlockEnd.height);
-    const receiveTXs = await this.getAllReceiveTXs(
-      start,
-      latestBlockEnd.height
-    );
+    const receiveTXs = await this.getAllReceiveTXs(start, latestBlockEnd.height);
     const transactions: any[] = receiveTXs.concat(changeTXs);
     await this.wdb.watch();
-    await this.insertTransactions(transactions);
-    await put(this.store, `latest_block_${this.selectedID}`, latestBlockEnd);
+    const skipped = await this.insertTransactions(transactions);
+    await put(this.store, `latest_block_${walletId}`, latestBlockEnd);
 
-    this.rescanning = false;
-    this.pushState();
-    await this.pushShakeMessage("");
-    return;
+    this._lastSkipped = skipped;
+    return skipped;
+  };
+
+  // Public entry, also reachable directly over MessageTypes.FULL_RESCAN. It
+  // needs the same guard and the same try/finally as checkForRescan: without
+  // them a direct call could run concurrently with a poller scan, and a throw
+  // left rescanning latched true so every later sync declined at the guard.
+  fullRescan = async (start = 0): Promise<string[]> => {
+    if (this.rescanning) return this._lastSkipped;
+
+    this.rescanning = true;
+
+    try {
+      await this.pushState();
+      return await this._runFullRescan(start);
+    } finally {
+      this.rescanning = false;
+      this.forceStopRescan = false;
+      await this.pushState();
+      await this.pushShakeMessage("");
+    }
   };
 
   checkForRescan = async () => {
     if (!this.selectedID || this.rescanning || this.locked) return;
 
-    this.rescanning = true;
-    await this.pushState();
+    let didRescan = false;
+    let failed = false;
+    let stopped = false;
+    let skipped: string[] = [];
 
-    await this.pushShakeMessage("Checking status...");
-    const latestBlockNow = await this.exec("node", "getLatestBlock");
-    const latestBlockLast = await get(
-      this.store,
-      `latest_block_${this.selectedID}`
-    );
+    this.rescanning = true;
 
     try {
+      // Inside the try. pushState reads the wallet tip, which is missing
+      // after a reset until the next scan rebuilds it; outside, that threw
+      // with the flag already set and stalled sync permanently.
+      await this.pushState();
+      await this.pushShakeMessage("Checking status...");
+
+      // Both of these used to sit outside the try. A node that was down or
+      // answering 5xx made getLatestBlock reject here, and the rejection
+      // escaped with rescanning still true — which every later call bails on
+      // at the guard above. The wallet then stopped syncing for the rest of
+      // the worker's life while still reporting itself as fine.
+      const latestBlockNow = await this.exec("node", "getLatestBlock");
+      const latestBlockLast = await get(
+        this.store,
+        `latest_block_${this.selectedID}`
+      );
+
       if (latestBlockLast && latestBlockLast.height >= latestBlockNow.height) {
-        await this.pushShakeMessage("I am synchronized.");
+        // Nothing new to scan, so nothing has repaired an earlier failure
+        // either — carry the last scan's casualties forward.
+        skipped = this._lastSkipped;
       } else {
         // Catching up used to walk the missed blocks whenever the gap was 100
         // or less, and only fall back to this when it was larger. That had it
@@ -2350,26 +2724,79 @@ class WalletService extends GenericService {
         // range, because hsd ignores the block range on /tx/address. So its cost
         // tracks wallet size, not time away, and it only loses to walking blocks
         // for a wallet with tens of thousands of transactions.
-        await this.fullRescan(0);
+        // Set first: a scan that inserted transactions and then threw has
+        // still changed what the lists should show.
+        didRescan = true;
+        skipped = await this._runFullRescan(0);
+      }
+    } catch (e: any) {
+      // A user-initiated stop unwinds through here as an exception; it is not
+      // a failure and should not be reported as one.
+      if (e?.message === "rescan stopped.") {
+        stopped = true;
+      } else {
+        console.error(e);
+        failed = true;
+      }
+    } finally {
+      this.rescanning = false;
+      await this.pushState();
+
+      // A sync can confirm a name covenant, so both cached views are stale by
+      // definition once one has run. The domains tab used to be left behind
+      // entirely, which is why a finalize only showed up after closing and
+      // reopening the popup — that remounts Home, which refetches. Each push
+      // is isolated so one failure cannot swallow the others.
+      //
+      // Neither cache is dropped here. getTransactions now keys on the hashes
+      // and heights it actually read, so it re-derives when something moved
+      // and short-circuits when nothing did; nulling it would force a full
+      // toDetails rebuild of the entire history on every poller tick.
+      try {
+        await pushMessage({
+          type: ActionType.SET_TRANSACTIONS,
+          payload: await this.getTransactions(),
+        });
+      } catch (e) {
+        console.error("Failed to refresh transactions after sync:", e);
       }
 
-      this.rescanning = false;
-      await this.pushState();
-      await this.pushShakeMessage(`I am synchonized.`);
-    } catch (e) {
-      console.error(e);
-      this.rescanning = false;
-      await this.pushState();
-      await this.pushShakeMessage(`Something went wrong while rescanning.`);
-    } finally {
-      await pushMessage({
-        type: ActionType.SET_TRANSACTIONS,
-        payload: await this.getTransactions(),
-      });
+      // getDomainNames has no short-circuit — it walks every name doing an
+      // async getCoin — so it only runs when a scan actually happened, not on
+      // the ticks that find nothing new.
+      if (didRescan) {
+        try {
+          this.domains = null;
+          await this.getDomainNames();
+        } catch (e) {
+          console.error("Failed to refresh domains after sync:", e);
+        }
+      }
 
       // Update balance in Redux store when new transactions are detected
-      const balance = await this.getWalletBalance(this.selectedID, this.selectedAccount);
-      await pushMessage(setWalletBalance(balance));
+      try {
+        const balance = await this.getWalletBalance(
+          this.selectedID,
+          this.selectedAccount
+        );
+        await pushMessage(setWalletBalance(balance));
+      } catch (e) {
+        console.error("Failed to refresh balance after sync:", e);
+      }
+
+      // Last, deliberately. getTransactions ends by clearing the shake
+      // message, so anything written before these refreshes is wiped — which
+      // is how the "could not read N transactions" warning used to disappear
+      // the moment it mattered.
+      await this.pushShakeMessage(
+        stopped
+          ? ``
+          : failed
+          ? `Something went wrong while rescanning.`
+          : skipped.length
+          ? `Synced, but ${skipped.length} transaction(s) could not be read.`
+          : `I am synchonized.`
+      );
     }
   };
 
@@ -2599,7 +3026,9 @@ class WalletService extends GenericService {
       this.selectedID = walletIDs.filter((id) => id !== "primary")[0];
     }
 
-    this.checkForRescan();
+    this.checkForRescan().catch((e) =>
+      console.error("checkForRescan failed:", e)
+    );
     await this.initPoller();
   }
 
