@@ -2,7 +2,17 @@ import React, {ReactElement, useCallback, useEffect, useState} from "react";
 import {useDispatch} from "react-redux";
 import {useQueuedTXByHash, useTXQueue} from "@src/ui/ducks/queue";
 import Button, {ButtonType} from "@src/ui/components/Button";
-import {getTXAction, getTXNameHash, getTXRecipient, getTXRecords, getTXTransferRecipient, getTXValue} from "@src/util/transaction";
+import {
+  canRebuildTx,
+  getTXAction,
+  getTXCovenants,
+  getTXRecipients,
+  getTXRecords,
+  getTXSpendableDelta,
+  getTXTransferRecipients,
+  getTXValue,
+  TXRecipient,
+} from "@src/util/transaction";
 import {fetchPendingTransactions, SignMessageRequest, Transaction} from "@src/ui/ducks/transactions";
 import Input from "@src/ui/components/Input";
 import {formatNumber, fromDollaryDoos} from "@src/util/number";
@@ -51,6 +61,7 @@ export default function ConfirmTx(): ReactElement {
   const pendingTx = useQueuedTXByHash(pendingTXHashes[currentIndex]);
   const action = getTXAction(pendingTx);
   const [isUpdating, setUpdating] = useState(false);
+  const canEdit = !!pendingTx && canRebuildTx(pendingTx);
   const [confirming, setConfirming] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const dispatch = useDispatch();
@@ -95,7 +106,7 @@ export default function ConfirmTx(): ReactElement {
     });
   }, []);
 
-  if (isUpdating) {
+  if (isUpdating && canEdit) {
     return (
       <UpdateTx hash={pendingTx.hash} onCancel={() => setUpdating(false)} />
     );
@@ -155,11 +166,15 @@ export default function ConfirmTx(): ReactElement {
 
   return (
     <RegularView className="confirm-tx">
-      <RegularViewHeader onClose={() => setUpdating(true)} actionText="Edit">
+      <RegularViewHeader
+        onClose={canEdit ? () => setUpdating(true) : undefined}
+        actionText={canEdit ? "Edit" : undefined}
+      >
         {actionToTitle[action] || "Send Raw Transaction"}
       </RegularViewHeader>
       <RegularViewContent>
         <ConfirmContent hash={pendingTXHashes[currentIndex]} />
+        <TxExtras hash={pendingTXHashes[currentIndex]} />
         <TxDetail hash={pendingTXHashes[currentIndex]} />
         <NetTotal hash={pendingTXHashes[currentIndex]} />
       </RegularViewContent>
@@ -185,42 +200,27 @@ export default function ConfirmTx(): ReactElement {
   );
 }
 
+// Net change to the wallet's spendable balance: what it spends minus what
+// comes back to it as spendable coins. Payments to other wallets, extra
+// outputs and the fee all reduce it, whatever the TX's action is, so nothing
+// leaving the wallet can hide behind a covenant that "has no value".
 function NetTotal(props: {hash: string}): ReactElement {
   const pendingTx = useQueuedTXByHash(props.hash);
-  const value = getTXValue(pendingTx);
-  const action = getTXAction(pendingTx);
 
   if (pendingTx.method) return <></>;
 
-  switch (action) {
-    case "REVEAL":
-    case "REDEEM":
-    case "REGISTER":
-      return (
-        <div className="confirm-tx__total-group">
-          <div className="confirm-tx__total-group__label">Net Total:</div>
-          <div className="confirm-tx__total-group__amount">
-            {formatNumber(fromDollaryDoos(Math.abs(value) - pendingTx.fee, 6))}{" "}
-            HNS
-          </div>
-        </div>
-      );
-    case "BID":
-    case "OPEN":
-    case "UPDATE":
-    case "RENEW":
-    case "SEND":
-    default:
-      return (
-        <div className="confirm-tx__total-group">
-          <div className="confirm-tx__total-group__label">Net Total:</div>
-          <div className="confirm-tx__total-group__amount">
-            {formatNumber(fromDollaryDoos(-Math.abs(value) - pendingTx.fee, 6))}{" "}
-            HNS
-          </div>
-        </div>
-      );
-  }
+  const delta = getTXSpendableDelta(pendingTx);
+
+  return (
+    <div className="confirm-tx__total-group">
+      <div className="confirm-tx__total-group__label">Net Total:</div>
+      <div className="confirm-tx__total-group__amount">
+        {delta === null
+          ? "Unknown"
+          : `${formatNumber(fromDollaryDoos(delta, 6))} HNS`}
+      </div>
+    </div>
+  );
 }
 
 function TxDetail(props: {hash: string}): ReactElement {
@@ -261,9 +261,6 @@ function TxDetail(props: {hash: string}): ReactElement {
                   <div className="confirm-tx__input-group__value">
                     {fromDollaryDoos(input.coin.value, 6)} HNS
                   </div>
-                </div>
-                <div className="confirm-tx__input-group__value">
-                  {fromDollaryDoos(input.coin.value, 6)} HNS
                 </div>
               </>
             );
@@ -319,21 +316,13 @@ function ConfirmContent(props: {hash: string}): ReactElement {
   const pendingTx = useQueuedTXByHash(props.hash);
   const value = getTXValue(pendingTx);
   const action = getTXAction(pendingTx);
-  const nameHash = getTXNameHash(pendingTx);
-  const recipientAddress = getTXRecipient(pendingTx);
+  const covenants = getTXCovenants(pendingTx);
+  const recipients = getTXRecipients(pendingTx);
   const raw = getTXRecords(pendingTx);
-  const [name, setName] = useState("");
-
-  useEffect(() => {
-    (async () => {
-      const {result} = await postMessage({
-        type: MessageTypes.GET_NAME_BY_HASH,
-        payload: nameHash,
-      });
-
-      setName(toUnicode(result));
-    })();
-  }, [nameHash]);
+  const names = useNames(covenants.map(c => c.nameHash));
+  // Every name the TX touches, not just the first: a batch reveal or redeem
+  // otherwise looks like it only acts on one name.
+  const name = uniq(covenants.map(c => nameLabel(names, c.nameHash))).join(", ");
 
   if (pendingTx.method) return <></>;
 
@@ -341,17 +330,41 @@ function ConfirmContent(props: {hash: string}): ReactElement {
     case "SEND":
       return (
         <>
-          <Input
-            label="Recipient Address"
-            value={recipientAddress}
-            spellCheck={false}
-            disabled
-          />
-          <Input
-            label="Net Amount"
-            value={fromDollaryDoos(Math.abs(value), 6)}
-            disabled
-          />
+          {recipients.length === 1 && (
+            <>
+              <Input
+                label="Recipient Address"
+                value={recipients[0].address}
+                spellCheck={false}
+                disabled
+              />
+              <Input
+                label="Amount"
+                value={fromDollaryDoos(recipients[0].value, 6)}
+                disabled
+              />
+            </>
+          )}
+          {recipients.length > 1 && (
+            <>
+              <RecipientList
+                label={`Recipients (${recipients.length})`}
+                recipients={recipients}
+              />
+              <Input
+                label="Total Sent"
+                value={fromDollaryDoos(sumValues(recipients), 6)}
+                disabled
+              />
+            </>
+          )}
+          {recipients.length === 0 && (
+            <Input
+              label="Recipient Address"
+              value="This wallet (every output comes back to you)"
+              disabled
+            />
+          )}
           <Input
             label="Estimated Fee"
             value={fromDollaryDoos(pendingTx.fee, 6)}
@@ -399,18 +412,30 @@ function ConfirmContent(props: {hash: string}): ReactElement {
         </>
       );
     case "FINALIZE": {
-      // The FINALIZE output carries the new owner's address — surface it so the
-      // user can verify the destination before this irreversible step.
-      const finalizeOutput = pendingTx.outputs.find(
+      // The FINALIZE outputs carry the new owners' addresses. Surface every
+      // one so the user can verify the destination before this irreversible
+      // step.
+      const finalizeOutputs = pendingTx.outputs.filter(
         (o: any) => o.covenant.action === "FINALIZE"
       );
       return (
         <>
           <Input label="TLD" value={name} spellCheck={false} disabled />
-          {finalizeOutput && (
+          {finalizeOutputs.length === 1 && (
             <Input
               label="New Owner Address"
-              value={finalizeOutput.address}
+              value={finalizeOutputs[0].address}
+              spellCheck={false}
+              disabled
+            />
+          )}
+          {finalizeOutputs.length > 1 && (
+            <Textarea
+              label="New Owner Addresses"
+              value={finalizeOutputs
+                .map((o: any) => `${nameLabel(names, o.covenant.items[0])}: ${o.address}`)
+                .join("\n")}
+              rows={Math.min(finalizeOutputs.length * 2, 8)}
               spellCheck={false}
               disabled
             />
@@ -424,27 +449,39 @@ function ConfirmContent(props: {hash: string}): ReactElement {
       );
     }
     case "TRANSFER": {
-      const recipient = getTXTransferRecipient(pendingTx);
-      let recipientAddr = "";
-      try {
-        if (recipient) {
-          recipientAddr = Address.fromHash(
-            Buffer.from(recipient.hash, "hex"),
-            recipient.version
+      const transfers = getTXTransferRecipients(pendingTx).map(t => {
+        let address = "";
+        try {
+          address = Address.fromHash(
+            Buffer.from(t.hash, "hex"),
+            t.version
           ).toString(Network.get(networkType));
+        } catch (e) {
+          address = `(unreadable address, version ${t.version}, hash ${t.hash})`;
         }
-      } catch (e) {
-        recipientAddr = "";
-      }
+        return {nameHash: t.nameHash, address};
+      });
       return (
         <>
           <Input label="TLD" value={name} spellCheck={false} disabled />
-          <Input
-            label="Recipient Address"
-            value={recipientAddr}
-            spellCheck={false}
-            disabled
-          />
+          {transfers.length === 1 ? (
+            <Input
+              label="Recipient Address"
+              value={transfers[0].address}
+              spellCheck={false}
+              disabled
+            />
+          ) : (
+            <Textarea
+              label="Recipient Addresses"
+              value={transfers
+                .map(t => `${nameLabel(names, t.nameHash)}: ${t.address}`)
+                .join("\n")}
+              rows={Math.min(transfers.length * 2, 8)}
+              spellCheck={false}
+              disabled
+            />
+          )}
           <Input
             label="Estimated Fee"
             value={fromDollaryDoos(pendingTx.fee, 6)}
@@ -493,4 +530,112 @@ function ConfirmContent(props: {hash: string}): ReactElement {
     default:
       return <></>;
   }
+}
+
+function uniq(list: string[]): string[] {
+  return list.filter((item, i) => list.indexOf(item) === i);
+}
+
+function sumValues(list: {value: number}[]): number {
+  return list.reduce((sum, item) => sum + item.value, 0);
+}
+
+// Looks up the names for a set of name hashes. The background only returns
+// a name that hashes back to the requested hash, so a missing entry means
+// the name could not be verified.
+function useNames(hashes: string[]): {[hash: string]: string | null} {
+  const [names, setNames] = useState<{[hash: string]: string | null}>({});
+  const key = uniq(hashes.filter(Boolean)).join(",");
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const out: {[hash: string]: string | null} = {};
+      for (const hash of key ? key.split(",") : []) {
+        try {
+          const {result} = await postMessage({
+            type: MessageTypes.GET_NAME_BY_HASH,
+            payload: hash,
+          });
+          out[hash] = typeof result === "string" ? toUnicode(result) : null;
+        } catch (e) {
+          out[hash] = null;
+        }
+      }
+      if (!cancelled) setNames(out);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [key]);
+
+  return names;
+}
+
+function nameLabel(names: {[hash: string]: string | null}, hash: string): string {
+  if (!(hash in names)) return "";
+  return names[hash] || `unverified name (hash ${hash.slice(0, 16)}...)`;
+}
+
+function RecipientList(props: {
+  label: string;
+  recipients: TXRecipient[];
+}): ReactElement {
+  const lines = props.recipients.map(r => {
+    const prefix = r.action !== "NONE" ? `${r.action} ` : "";
+    return `${prefix}${fromDollaryDoos(r.value, 6)} HNS to ${r.address}`;
+  });
+
+  return (
+    <Textarea
+      label={props.label}
+      value={lines.join("\n")}
+      rows={Math.min(lines.length * 2, 10)}
+      spellCheck={false}
+      disabled
+    />
+  );
+}
+
+// What the per-action fields above do not cover: every output paying
+// another wallet that is not the action's expected destination, and, when a
+// TX mixes covenant types, each name with what is being done to it.
+function TxExtras(props: {hash: string}): ReactElement {
+  const pendingTx = useQueuedTXByHash(props.hash);
+  const action = pendingTx && getTXAction(pendingTx);
+  const covenants = pendingTx ? getTXCovenants(pendingTx) : [];
+  const names = useNames(covenants.map(c => c.nameHash));
+
+  if (!pendingTx || pendingTx.method) return <></>;
+
+  // A SEND lists all its recipients itself.
+  const others = action === "SEND"
+    ? []
+    : getTXRecipients(pendingTx).filter(r =>
+      !(action === "FINALIZE" && r.action === "FINALIZE")
+    );
+
+  const mixed = uniq(covenants.map(c => c.action)).length > 1;
+
+  return (
+    <>
+      {mixed && (
+        <Textarea
+          label="Name Actions"
+          value={covenants
+            .map(c => `${c.action} ${nameLabel(names, c.nameHash)}`)
+            .join("\n")}
+          rows={Math.min(covenants.length, 8)}
+          spellCheck={false}
+          disabled
+        />
+      )}
+      {!!others.length && (
+        <RecipientList
+          label={`Also Pays Other Addresses (${others.length})`}
+          recipients={others}
+        />
+      )}
+    </>
+  );
 }

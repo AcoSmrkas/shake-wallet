@@ -1,4 +1,5 @@
 import {SignMessageRequest, Transaction} from "@src/ui/ducks/transactions";
+const {Resource} = require("hsd/lib/dns/resource");
 
 const ANYONE_CAN_SPEND_ADDRESS = 'hs1qpqlajp07qr5e0qk83hesw5d9vyxe0768c8uejqhlvyecsyyfyw4s4knvan';
 
@@ -281,15 +282,84 @@ export function getTXRecipient(tx: Transaction|SignMessageRequest): string {
     return '';
   }
 
-  // This TX must have been a plain send from the wallet.
-  // Assume that the first non-wallet output of the TX is the "to".
-  const output = tx.outputs.filter(({path}) => !path)[0];
+  // A plain send has exactly one recipient only when exactly one output
+  // leaves the wallet. Anything else (a Rosen bridge lock with its data
+  // outputs, a batch payment) has no single "recipient" and callers should
+  // list getTXRecipients instead.
+  const recipients = getTXRecipients(tx);
 
-  if (!output) {
+  if (recipients.length !== 1) {
     return '';
   }
 
-  return output.address;
+  return recipients[0].address;
+}
+
+// Whether an output pays this wallet. History txs (wallet Details JSON) mark
+// wallet outputs with `path`; queued txs (MTX JSON) never carry `path`, the
+// queue loader sets `owned` instead. Check both.
+export function isOwnedOutput(output: {owned?: boolean; path?: any}): boolean {
+  return !!(output.owned || output.path);
+}
+
+export type TXRecipient = {
+  index: number;
+  address: string;
+  value: number;
+  action: string;
+};
+
+// Every output that does not pay this wallet, largest first, so the main
+// payment of a Rosen bridge lock is listed before its small data outputs.
+export function getTXRecipients(tx: Transaction|SignMessageRequest): TXRecipient[] {
+  if (tx.method) return [];
+
+  return tx.outputs
+    .map((output, index) => ({
+      index,
+      address: output.address,
+      value: output.value,
+      action: output.covenant.action,
+      owned: isOwnedOutput(output),
+    }))
+    .filter(o => !o.owned)
+    .sort((a, b) => b.value - a.value || a.index - b.index)
+    .map(({owned, ...rest}) => rest);
+}
+
+// hsd lets the coin selector spend coins under these covenants
+// (Covenant#isNonspendable is false for them); everything else is locked.
+const SPENDABLE_ACTIONS: {[action: string]: true} = {
+  NONE: true,
+  OPEN: true,
+  REDEEM: true,
+};
+
+// Change in this wallet's spendable balance if a queued tx confirms:
+// spendable coins the wallet gets back minus spendable coins it spends. It
+// includes the fee and anything paid to someone else, and moves into or out
+// of locked name coins (a bid's lockup, a reveal's returned blind). Only
+// meaningful for queued txs, whose inputs are all wallet coins carrying
+// `coin`. Returns null when an input's value is unknown.
+export function getTXSpendableDelta(tx: Transaction|SignMessageRequest): number | null {
+  if (tx.method) return null;
+
+  let delta = 0;
+
+  for (const input of tx.inputs) {
+    if (!input.coin) return null;
+    if (SPENDABLE_ACTIONS[input.coin.covenant.action]) {
+      delta -= input.coin.value;
+    }
+  }
+
+  for (const output of tx.outputs) {
+    if (isOwnedOutput(output) && SPENDABLE_ACTIONS[output.covenant.action]) {
+      delta += output.value;
+    }
+  }
+
+  return delta;
 }
 
 // For a TRANSFER covenant the destination is encoded in the covenant items
@@ -360,6 +430,133 @@ export function getTXNameHashes(tx: Transaction|SignMessageRequest): string[] {
   }
 
   return hashes;
+}
+
+export type TXCovenant = {
+  action: string;
+  nameHash: string;
+};
+
+// Every (covenant action, name) pair a TX carries, in output order, without
+// duplicates. Unlike getTXNameHashes this does not stop at the first covenant
+// type, so a batch that reveals one name and redeems another lists both. The
+// confirm screen uses it so no name a TX touches goes unshown.
+export function getTXCovenants(tx: Transaction|SignMessageRequest): TXCovenant[] {
+  if (tx.method) return [];
+
+  const out: TXCovenant[] = [];
+  const seen: {[key: string]: true} = {};
+
+  for (const output of tx.outputs) {
+    const {action, items} = output.covenant;
+
+    if (action === 'NONE') continue;
+
+    const nameHash = items[0] || '';
+    const key = `${action}:${nameHash}`;
+
+    if (seen[key]) continue;
+
+    seen[key] = true;
+    out.push({action, nameHash});
+  }
+
+  return out;
+}
+
+// All TRANSFER destinations in a TX, one per TRANSFER output, in order.
+export function getTXTransferRecipients(
+  tx: Transaction | SignMessageRequest
+): {nameHash: string; version: number; hash: string}[] {
+  if (tx.method) return [];
+
+  return tx.outputs
+    .filter(output => output.covenant.action === 'TRANSFER')
+    .map(output => ({
+      nameHash: output.covenant.items[0] || '',
+      version: parseInt(output.covenant.items[2] || '', 16) || 0,
+      hash: output.covenant.items[3] || '',
+    }));
+}
+
+const REBUILDABLE_ACTIONS: {[action: string]: true} = {
+  OPEN: true,
+  BID: true,
+  REVEAL: true,
+  REDEEM: true,
+  REGISTER: true,
+  UPDATE: true,
+  RENEW: true,
+  TRANSFER: true,
+  FINALIZE: true,
+};
+
+// Whether the Edit screen can rebuild this queued TX without changing what it
+// does. The edit screens recreate a TX from a few fields (one recipient and
+// amount, or one name), so anything with more moving parts would be silently
+// reduced to its first part: a Rosen bridge lock losing its data outputs, a
+// batch reveal keeping one name, an extra payment being dropped.
+export function canRebuildTx(tx: Transaction|SignMessageRequest): boolean {
+  if (tx.method) return false;
+
+  const covenants = getTXCovenants(tx);
+  const recipients = getTXRecipients(tx);
+  const ownedPlain = tx.outputs.filter(
+    o => isOwnedOutput(o) && o.covenant.action === 'NONE'
+  );
+
+  // At most one change output; more means outputs back to the wallet that
+  // the rebuild would not recreate.
+  if (ownedPlain.length > 1) return false;
+
+  if (!covenants.length) {
+    return recipients.length === 1;
+  }
+
+  if (covenants.length !== 1) return false;
+
+  const {action} = covenants[0];
+
+  if (!REBUILDABLE_ACTIONS[action]) return false;
+
+  // The only output allowed to leave the wallet is a finalize to the name's
+  // new owner.
+  if (recipients.some(r => !(action === 'FINALIZE' && r.action === 'FINALIZE'))) {
+    return false;
+  }
+
+  const covenantOutputs = tx.outputs.filter(o => o.covenant.action === action);
+
+  switch (action) {
+    case 'BID':
+      // The bid amount is only known when the queue entry recorded it;
+      // without it the edit screen would turn the whole lockup into the bid.
+      return covenantOutputs.length === 1 && !!tx.bid;
+    case 'OPEN':
+    case 'RENEW':
+    case 'TRANSFER':
+    case 'FINALIZE':
+    case 'REGISTER':
+    case 'UPDATE':
+      if (covenantOutputs.length !== 1) return false;
+      break;
+  }
+
+  if (action === 'REGISTER' || action === 'UPDATE') {
+    // The edit screen re-encodes the records it parsed. Data that does not
+    // survive that round trip (a cancel's empty resource, non-standard
+    // bytes) cannot be rebuilt as-is.
+    const raw = getTXRecords(tx);
+    try {
+      const parsed = Resource.fromRaw(Buffer.from(raw, 'hex'));
+      const again = Resource.fromJSON(parsed.toJSON()).encode().toString('hex');
+      if (again !== raw.toLowerCase()) return false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 export function getTXNameHash(tx: Transaction|SignMessageRequest): string {
