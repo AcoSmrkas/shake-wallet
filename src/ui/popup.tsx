@@ -7,7 +7,11 @@ import {HashRouter} from "react-router-dom";
 
 const store = configureAppStore();
 
-chrome.runtime.onMessage.addListener((action) => {
+// Redux pushes come from the background worker. Content scripts can reach
+// this listener too (runtime.sendMessage goes to every extension page), so
+// drop anything sent from a tab.
+chrome.runtime.onMessage.addListener((action, sender) => {
+  if (sender.id !== chrome.runtime.id || sender.tab) return;
   store.dispatch(action);
 });
 

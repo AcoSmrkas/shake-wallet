@@ -7,6 +7,11 @@ import MessageSender = chrome.runtime.MessageSender;
 
 type Controller = (app: AppService, message: MessageAction, sender: MessageSender) => Promise<any>;
 
+type Waiter = {
+  resolve: (data: any) => void;
+  reject: (err: Error) => void;
+};
+
 // A dApp request waiting on the user. Only one may be open at a time; the
 // confirmation window, the event listeners and the queue entry belong to it
 // and are released together in settle().
@@ -14,8 +19,11 @@ type DappRequest = {
   id: string;
   origin: string;
   kind: "connect" | "unlock" | "tx";
-  resolve: (data: any) => void;
-  reject: (err: Error) => void;
+  // connect() calls from the same origin share one request.
+  waiters: Waiter[];
+  // Wallet whose queue holds the entry, so cleanup still finds it after the
+  // user switches wallet.
+  walletId: string | null;
   windowId: number | null;
   queued: boolean;
   submitting: boolean;
@@ -25,10 +33,19 @@ type DappRequest = {
   cleanups: Array<() => void>;
 };
 
-const REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+// Chrome stops a service worker whose event has been running for five
+// minutes, which would drop the dApp's reply. Settle well before that.
+const REQUEST_TIMEOUT_MS = 3.5 * 60 * 1000;
+// Upper bound for a signature or broadcast already under way at timeout.
+const SUBMIT_BACKSTOP_MS = 60 * 1000;
+// After a site's connection request is turned down, it may not reopen the
+// wallet window for this long.
+const CONNECT_COOLDOWN_MS = 15 * 1000;
+const BUSY_MESSAGE = "Another transaction is already pending confirmation.";
 
 let popupId: number | null = null;
 let activeRequest: DappRequest | null = null;
+const connectRejectedAt = new Map<string, number>();
 
 function newRequestId(): string {
   const bytes = new Uint8Array(16);
@@ -36,25 +53,27 @@ function newRequestId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Claims the single request slot synchronously, before any await, so two
-// requests arriving together cannot both pass the check.
+function asError(e: any): Error {
+  return e instanceof Error ? e : new Error(String(e));
+}
+
+// Claims the single request slot. The check and the claim run in one
+// synchronous step, so two requests arriving together cannot both pass.
 function beginRequest(
   app: AppService,
   origin: string,
   kind: DappRequest["kind"],
-  resolve: (data: any) => void,
-  reject: (err: Error) => void
+  waiter: Waiter,
+  walletId: string | null = null
 ): DappRequest {
-  if (activeRequest) {
-    throw new Error("Another request is already pending confirmation.");
-  }
+  if (activeRequest) throw new Error(BUSY_MESSAGE);
 
   const req: DappRequest = {
     id: newRequestId(),
     origin,
     kind,
-    resolve,
-    reject,
+    waiters: [waiter],
+    walletId,
     windowId: null,
     queued: false,
     submitting: false,
@@ -68,8 +87,19 @@ function beginRequest(
 
   const timer = setTimeout(() => {
     req.timedOut = true;
-    // A signature or broadcast already under way reports back on its own.
-    if (!req.submitting) settle(app, req, new Error("request timed out."));
+
+    if (!req.submitting) {
+      settle(app, req, new Error("request timed out."));
+      return;
+    }
+
+    // A signature or broadcast is under way and normally reports back. Do
+    // not let a hung one hold the slot.
+    const backstop = setTimeout(
+      () => settle(app, req, new Error("request timed out.")),
+      SUBMIT_BACKSTOP_MS
+    );
+    req.cleanups.push(() => clearTimeout(backstop));
   }, REQUEST_TIMEOUT_MS);
   req.cleanups.push(() => clearTimeout(timer));
 
@@ -90,19 +120,43 @@ function settle(app: AppService, req: DappRequest, err: Error | null, value?: an
 
   if (activeRequest === req) activeRequest = null;
 
+  if (err && req.kind === "connect") {
+    connectRejectedAt.set(req.origin, Date.now());
+  }
+
   if (err && req.queued) {
-    app.exec("wallet", "removeQueuedRequest", req.id).catch(console.error);
+    app
+      .exec("wallet", "removeQueuedRequest", req.id, req.walletId)
+      .catch(console.error);
   }
 
   if (req.windowId !== null && !req.windowClosed) {
+    // Forget the window now; the next request must not reuse one that is
+    // already closing.
+    if (popupId === req.windowId) popupId = null;
     chrome.windows.remove(req.windowId).catch(() => {});
   }
 
-  if (err) {
-    req.reject(err);
-  } else {
-    req.resolve(value);
+  for (const waiter of req.waiters) {
+    if (err) {
+      waiter.reject(err);
+    } else {
+      waiter.resolve(value);
+    }
   }
+}
+
+// Ends the pending dApp request, if any, when something outside it makes it
+// moot: the user switched or reset the wallet, or disconnected the site.
+export function cancelActiveRequest(
+  app: AppService,
+  reason: string,
+  filter?: (req: {origin: string; kind: string}) => boolean
+) {
+  const req = activeRequest;
+  if (!req || req.settled) return;
+  if (filter && !filter(req)) return;
+  settle(app, req, new Error(reason));
 }
 
 function listen(app: AppService, req: DappRequest, event: string, handler: (...args: any[]) => void) {
@@ -126,11 +180,34 @@ async function showPopup(app: AppService, req: DappRequest) {
 
   if (req.settled) {
     // Answered (from the toolbar popup, say) while the window was opening.
-    if (popup.id !== undefined) chrome.windows.remove(popup.id).catch(() => {});
+    if (popup.id !== undefined) {
+      if (popupId === popup.id) popupId = null;
+      chrome.windows.remove(popup.id).catch(() => {});
+    }
     return;
   }
 
   req.windowId = popup.id ?? null;
+}
+
+// Wraps a popup submit so a window close or timeout that lands while the
+// wallet is still loading or signing cannot report "user rejected." for a
+// transaction that then goes out.
+async function whileSubmitting<T>(app: AppService, run: () => Promise<T>): Promise<T> {
+  const req = activeRequest;
+  const mark = !!req && req.kind === "tx" && !req.settled;
+  if (mark) req!.submitting = true;
+
+  try {
+    return await run();
+  } finally {
+    if (mark && !req!.settled) {
+      req!.submitting = false;
+      if (req!.windowClosed || req!.timedOut) {
+        settle(app, req!, new Error(req!.timedOut ? "request timed out." : "user rejected."));
+      }
+    }
+  }
 }
 
 function track(app: AppService, name: string) {
@@ -138,7 +215,9 @@ function track(app: AppService, name: string) {
 }
 
 // Reads and requests from a web page need an origin the user approved through
-// connect(). Requests that touch wallet data also need the wallet unlocked.
+// connect(). Reads of balance and address also need the wallet unlocked, as
+// they did before; queued requests do not, because the confirmation window
+// asks for the password first.
 async function requireConnected(
   app: AppService,
   sender: MessageSender,
@@ -168,22 +247,23 @@ function dappQueuedRequest(
   build: (app: AppService, payload: any) => Promise<any>
 ): Controller {
   return async (app, message, sender) => {
-    const origin = dappOrigin(sender);
+    // Checked before claiming the slot, so a site that is not connected
+    // cannot hold it.
+    const origin = await requireConnected(app, sender, {unlocked: false});
+    const {selectedID} = await app.exec("wallet", "getState");
 
     return new Promise((resolve, reject) => {
       let req: DappRequest;
 
       try {
-        req = beginRequest(app, origin, "tx", resolve, reject);
+        req = beginRequest(app, origin, "tx", {resolve, reject}, selectedID);
       } catch (e) {
         reject(e);
         return;
       }
 
       (async () => {
-        await requireConnected(app, sender);
-
-        const queue = await app.exec("wallet", "getTxQueue");
+        const queue = await app.exec("wallet", "getTxQueue", selectedID);
         if (queue.length) throw new Error("user has unconfirmed tx.");
 
         track(app, analyticsName);
@@ -217,8 +297,14 @@ function dappQueuedRequest(
         });
         req.queued = true;
 
+        if (req.settled) {
+          // Cancelled (wallet switch, say) while the entry was being written.
+          await app.exec("wallet", "removeQueuedRequest", req.id, req.walletId);
+          return;
+        }
+
         await showPopup(app, req);
-      })().catch((e) => settle(app, req, e instanceof Error ? e : new Error(String(e))));
+      })().catch((e) => settle(app, req, asError(e)));
     });
   };
 }
@@ -236,11 +322,37 @@ export const dappControllers: {[type: string]: Controller} = {
 
     if (approved && !locked) return true;
 
+    if (!approved) {
+      // Only the page itself may ask to connect, not an ad or embed inside it.
+      if (sender.frameId !== 0) {
+        throw new Error("connect() must be called from the top-level page.");
+      }
+
+      const rejectedAt = connectRejectedAt.get(origin) || 0;
+      if (Date.now() - rejectedAt < CONNECT_COOLDOWN_MS) {
+        throw new Error("user rejected.");
+      }
+    }
+
+    const kind = approved ? "unlock" : "connect";
+
     return new Promise((resolve, reject) => {
+      // Several connect() calls from one page wait on the same request.
+      const current = activeRequest;
+      if (
+        current &&
+        !current.settled &&
+        current.origin === origin &&
+        (current.kind === "connect" || current.kind === "unlock")
+      ) {
+        current.waiters.push({resolve, reject});
+        return;
+      }
+
       let req: DappRequest;
 
       try {
-        req = beginRequest(app, origin, approved ? "unlock" : "connect", resolve, reject);
+        req = beginRequest(app, origin, kind, {resolve, reject});
       } catch (e) {
         reject(e);
         return;
@@ -259,7 +371,7 @@ export const dappControllers: {[type: string]: Controller} = {
         }
 
         await showPopup(app, req);
-      })().catch((e) => settle(app, req, e instanceof Error ? e : new Error(String(e))));
+      })().catch((e) => settle(app, req, asError(e)));
     });
   },
 
@@ -279,17 +391,17 @@ export const dappControllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.GET_PENDING_TRANSACTIONS]: async (app, message, sender) => {
-    await requireConnected(app, sender);
+    await requireConnected(app, sender, {unlocked: false});
     return app.exec("wallet", "getPendingTransactions", undefined, true);
   },
 
   [MessageTypes.GET_BIDS_BY_NAME]: async (app, message, sender) => {
-    await requireConnected(app, sender);
+    await requireConnected(app, sender, {unlocked: false});
     return app.exec("wallet", "getBidsByName", asString(message.payload));
   },
 
   [MessageTypes.GET_DOMAIN_NAMES]: async (app, message, sender) => {
-    await requireConnected(app, sender);
+    await requireConnected(app, sender, {unlocked: false});
     return app.exec("wallet", "getDomainNames");
   },
 
@@ -444,7 +556,9 @@ const controllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.REVOKE_ORIGIN]: async (app, message) => {
-    return app.exec("setting", "removeConnectedOrigin", asString(message.payload));
+    const origin = asString(message.payload);
+    cancelActiveRequest(app, "user rejected.", (req) => req.origin === origin);
+    return app.exec("setting", "removeConnectedOrigin", origin);
   },
 
   [MessageTypes.GET_AUTO_LOCK_MINUTES]: async (app) => {
@@ -463,15 +577,23 @@ const controllers: {[type: string]: Controller} = {
     return app.exec("wallet", "selectAccount", message.payload);
   },
 
+  // A pending dApp transaction was built from the current wallet's coins and
+  // queued in its queue; any of these makes it moot.
   [MessageTypes.SELECT_WALLET]: async (app, message) => {
+    const {selectedID} = await app.exec("wallet", "getState");
+    if (message.payload !== selectedID) {
+      cancelActiveRequest(app, "wallet changed.", (req) => req.kind === "tx");
+    }
     return app.exec("wallet", "selectWallet", message.payload);
   },
 
   [MessageTypes.RESET_WALLET]: async (app, message) => {
+    cancelActiveRequest(app, "wallet changed.", (req) => req.kind === "tx");
     return app.exec("wallet", "resetWallet");
   },
 
   [MessageTypes.REMOVE_WALLET]: async (app, message) => {
+    cancelActiveRequest(app, "wallet changed.", (req) => req.kind === "tx");
     return app.exec("wallet", "removeWallet", message.payload?.id);
   },
 
@@ -480,6 +602,7 @@ const controllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.CREATE_NEW_WALLET]: async (app, message) => {
+    cancelActiveRequest(app, "wallet changed.", (req) => req.kind === "tx");
     return app.exec("wallet", "createWallet", message.payload);
   },
 
@@ -557,7 +680,9 @@ const controllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.SUBMIT_TX]: async (app, message) => {
-    return app.exec("wallet", "submitTx", {hash: message.payload?.hash});
+    return whileSubmitting(app, () =>
+      app.exec("wallet", "submitTx", {hash: message.payload?.hash})
+    );
   },
 
   [MessageTypes.UPDATE_TX_FROM_QUEUE]: async (app, message) => {
@@ -711,7 +836,9 @@ const controllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.USE_LEDGER_PROXY]: async (app, message) => {
-    return app.exec("wallet", "useLedgerProxy", {hash: message.payload?.hash});
+    return whileSubmitting(app, () =>
+      app.exec("wallet", "useLedgerProxy", {hash: message.payload?.hash})
+    );
   },
 
   [MessageTypes.HASH_NAME]: async (app, message) => {

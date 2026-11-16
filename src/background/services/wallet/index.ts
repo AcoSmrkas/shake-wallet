@@ -99,8 +99,6 @@ class WalletService extends GenericService {
   store: typeof DB;
 
   private passphrase: string | undefined;
-  private failedUnlocks = 0;
-  private unlockBlockedUntil = 0;
   private unlockInFlight = false;
 
   constructor() {
@@ -133,14 +131,11 @@ class WalletService extends GenericService {
   // Every password check goes through here. After a few wrong guesses each
   // further attempt waits longer, up to five minutes. Attempts are serialized
   // so parallel guesses cannot skip the wait.
+  //
+  // The counters live in chrome.storage.session so that letting the worker
+  // idle out does not reset them. Session storage is cleared when the browser
+  // restarts and is not readable by content scripts.
   _withPasswordBackoff = async <T>(fn: () => Promise<T>): Promise<T> => {
-    const now = Date.now();
-
-    if (now < this.unlockBlockedUntil) {
-      const seconds = Math.ceil((this.unlockBlockedUntil - now) / 1000);
-      throw new Error(`Too many failed attempts. Try again in ${seconds}s.`);
-    }
-
     if (this.unlockInFlight) {
       throw new Error("A password check is already in progress.");
     }
@@ -148,17 +143,33 @@ class WalletService extends GenericService {
     this.unlockInFlight = true;
 
     try {
-      const result = await fn();
-      this.failedUnlocks = 0;
-      this.unlockBlockedUntil = 0;
-      return result;
-    } catch (e) {
-      this.failedUnlocks++;
-      if (this.failedUnlocks >= 3) {
-        const seconds = Math.min(2 ** (this.failedUnlocks - 3) * 5, 300);
-        this.unlockBlockedUntil = Date.now() + seconds * 1000;
+      const state = await readBackoff();
+      const now = Date.now();
+
+      if (now < state.blockedUntil) {
+        const seconds = Math.ceil((state.blockedUntil - now) / 1000);
+        throw new Error(`Too many failed attempts. Try again in ${seconds}s.`);
       }
-      throw e;
+
+      let result: T;
+
+      try {
+        result = await fn();
+      } catch (e) {
+        const failures = state.failures + 1;
+        const blockedUntil =
+          failures >= 3
+            ? Date.now() + Math.min(2 ** (failures - 3) * 5, 300) * 1000
+            : 0;
+        await writeBackoff({failures, blockedUntil});
+        throw e;
+      }
+
+      if (state.failures || state.blockedUntil) {
+        await writeBackoff({failures: 0, blockedUntil: 0});
+      }
+
+      return result;
     } finally {
       this.unlockInFlight = false;
     }
@@ -166,6 +177,7 @@ class WalletService extends GenericService {
 
   unlockWallet = async (password: string) => {
     const wallet = await this.wdb.get(this.selectedID);
+    if (!wallet) throw new Error("No wallet selected.");
     await this._withPasswordBackoff(() => wallet.unlock(password, ONE_MINUTE));
     this.passphrase = password;
     this.locked = false;
@@ -1964,11 +1976,12 @@ class WalletService extends GenericService {
 
   // Drops the queue entry of a dApp request that was rejected, closed or timed
   // out. Matched by request id because editing the tx changes its hash.
-  removeQueuedRequest = async (requestId: string) => {
+  removeQueuedRequest = async (requestId: string, walletId?: string | null) => {
     if (!requestId) return;
-    let txQueue = (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
+    const id = walletId || this.selectedID;
+    let txQueue = (await get(this.store, `tx_queue_${id}`)) || [];
     txQueue = txQueue.filter((tx: any) => tx.requestId !== requestId);
-    await put(this.store, `tx_queue_${this.selectedID}`, txQueue);
+    await put(this.store, `tx_queue_${id}`, txQueue);
     await this.updateTxQueue();
   };
 
@@ -2086,6 +2099,10 @@ class WalletService extends GenericService {
           } catch (e) {
             console.error('[Submit TX] Error:', e);
             throw e;
+          } finally {
+            // sendMTX leaves the master key decrypted on hsd's 60 second
+            // timer, during which hsd accepts any passphrase for it.
+            await wallet.lock();
           }
         }
       } catch (e: any) {
@@ -2093,7 +2110,10 @@ class WalletService extends GenericService {
         throw e;
       }
 
-      await this.removeTxFromQueue(txJSON);
+      // Signed and sent; a failure to tidy the queue must not hide that.
+      await this.removeTxFromQueue(txJSON).catch((e: any) =>
+        console.error("Failed to remove submitted tx from queue:", e)
+      );
       this.emit("txAccepted", returnValue, meta);
       return returnValue;
     }
@@ -3076,7 +3096,9 @@ class WalletService extends GenericService {
       await pushMessage(ledgerConnectHide());
 
       const json = retMtx.getJSON(this.network);
-      await this.removeTxFromQueue(txJSON);
+      await this.removeTxFromQueue(txJSON).catch((e: any) =>
+        console.error("Failed to remove submitted tx from queue:", e)
+      );
       this.emit("txAccepted", json, meta);
 
       return json;
@@ -3180,6 +3202,30 @@ class WalletService extends GenericService {
   async stop() {
     // MV3: Clear the chrome.alarm instead of setInterval
     await chrome.alarms.clear('walletPoller');
+  }
+}
+
+const BACKOFF_KEY = "passwordBackoff";
+
+type BackoffState = {failures: number; blockedUntil: number};
+
+async function readBackoff(): Promise<BackoffState> {
+  try {
+    const stored = (await chrome.storage.session.get(BACKOFF_KEY))[BACKOFF_KEY];
+    return {
+      failures: Number(stored?.failures) || 0,
+      blockedUntil: Number(stored?.blockedUntil) || 0,
+    };
+  } catch (e) {
+    return {failures: 0, blockedUntil: 0};
+  }
+}
+
+async function writeBackoff(state: BackoffState) {
+  try {
+    await chrome.storage.session.set({[BACKOFF_KEY]: state});
+  } catch (e) {
+    console.error("Failed to store password backoff:", e);
   }
 }
 

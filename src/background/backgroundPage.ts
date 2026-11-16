@@ -111,8 +111,17 @@ const AUTO_LOCK_TOUCH_INTERVAL_MS = 15 * 1000;
       touchAutoLock().catch((e) => console.error("auto-lock:", e));
 
       const controller = controllers[message.type];
-      if (controller) return controller(app, message, sender);
-      return;
+      if (!controller) return;
+
+      const res = await controller(app, message, sender);
+
+      if (message.type === MessageTypes.SET_AUTO_LOCK_MINUTES) {
+        // Apply a shorter time now rather than at the next touch.
+        lastAutoLockTouch = 0;
+        await touchAutoLock();
+      }
+
+      return res;
     }
 
     // Anything else is a web page reaching us through the content script.
