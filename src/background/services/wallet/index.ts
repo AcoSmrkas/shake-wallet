@@ -2193,7 +2193,8 @@ class WalletService extends GenericService {
 
   updateTxQueue = async () => {
     if (this.selectedID) {
-      const txQueue = await get(this.store, `tx_queue_${this.selectedID}`);
+      const txQueue =
+        (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
       await this._addOutputPathToTxQueue(txQueue);
       await pushMessage({
         type: QueueActionType.SET_TX_QUEUE,

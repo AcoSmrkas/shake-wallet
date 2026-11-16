@@ -32,6 +32,9 @@ type DappRequest = {
   // Last submit error reported by the wallet, for the dApp if nobody is left
   // to see it in the window.
   lastError: string;
+  // A cancel (wallet switch, disconnect) that arrived during a submit, applied
+  // once the submit ends without settling the request.
+  cancelReason: string;
   windowClosed: boolean;
   timedOut: boolean;
   settled: boolean;
@@ -83,6 +86,7 @@ function beginRequest(
     queued: false,
     submits: 0,
     lastError: "",
+    cancelReason: "",
     windowClosed: false,
     timedOut: false,
     settled: false,
@@ -169,8 +173,12 @@ export function cancelActiveRequest(
   const req = activeRequest;
   if (!req || req.settled) return;
   if (filter && !filter(req)) return;
-  // A confirmed submit is already under way; its result decides.
-  if (req.submits) return;
+  // A confirmed submit is already under way; its result decides, and the
+  // cancel applies only if it does not go through.
+  if (req.submits) {
+    req.cancelReason = reason;
+    return;
+  }
   settle(app, req, new Error(reason));
 }
 
@@ -185,7 +193,7 @@ async function showPopup(app: AppService, req: DappRequest) {
   const onRemoved = (windowId: number) => {
     if (windowId !== req.windowId) return;
     req.windowClosed = true;
-    if (!req.submits) settle(app, req, new Error("user rejected."));
+    if (!req.submits) settle(app, req, new Error(req.lastError || "user rejected."));
   };
 
   chrome.windows.onRemoved.addListener(onRemoved);
@@ -220,9 +228,15 @@ async function whileSubmitting<T>(app: AppService, run: () => Promise<T>): Promi
       req!.submits--;
       // Success for this request settles through txAccepted. Anything else
       // with nobody left in the window ends the request here.
-      if (!req!.settled && !req!.submits && (req!.windowClosed || req!.timedOut)) {
+      if (
+        !req!.settled &&
+        !req!.submits &&
+        (req!.windowClosed || req!.timedOut || req!.cancelReason)
+      ) {
         const reason =
-          req!.lastError || (req!.timedOut ? "request timed out." : "user rejected.");
+          req!.cancelReason ||
+          req!.lastError ||
+          (req!.timedOut ? "request timed out." : "user rejected.");
         settle(app, req!, new Error(reason));
       }
     }
@@ -307,13 +321,15 @@ function dappQueuedRequest(
           if (meta?.requestId === req.id) settle(app, req, new Error("user rejected."));
         });
 
+        // Marked first: if the write lands and the popup push after it fails,
+        // settle must still remove the entry.
+        req.queued = true;
         await app.exec(
           "wallet",
           "addTxToQueue",
           {...entry, origin, requestId: req.id},
           req.walletId
         );
-        req.queued = true;
 
         if (req.settled) {
           // Cancelled (wallet switch, say) while the entry was being written.

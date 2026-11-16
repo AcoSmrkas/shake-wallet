@@ -10,12 +10,13 @@ const store = configureAppStore();
 // Redux pushes come only from the background worker. runtime.sendMessage
 // reaches every extension page, so this would otherwise also see content
 // script relays and the other popup's requests (unlock_wallet carries the
-// password, which redux-logger prints in dev builds).
-const BACKGROUND_URL = chrome.runtime.getURL("js/backgroundPage.js");
+// password, which redux-logger prints in dev builds). Content scripts always
+// carry a tab, and popup.html is the only extension page.
+const POPUP_URL = chrome.runtime.getURL("popup.html");
 
 chrome.runtime.onMessage.addListener((action, sender) => {
   if (sender.id !== chrome.runtime.id || sender.tab) return;
-  if (sender.url && sender.url !== BACKGROUND_URL) return;
+  if (sender.url && sender.url.startsWith(POPUP_URL)) return;
   store.dispatch(action);
 });
 
