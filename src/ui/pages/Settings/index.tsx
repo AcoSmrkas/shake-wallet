@@ -37,6 +37,15 @@ import {useExplorer, setExplorer} from "@src/ui/ducks/app";
 
 const pkg = require("../../../../package.json");
 
+const AUTO_LOCK_CHOICES = [
+  {value: "1", children: "1 minute"},
+  {value: "5", children: "5 minutes"},
+  {value: "15", children: "15 minutes"},
+  {value: "30", children: "30 minutes"},
+  {value: "60", children: "1 hour"},
+  {value: "240", children: "4 hours"},
+];
+
 export default function Settings(): ReactElement {
   const history = useHistory();
 
@@ -456,6 +465,8 @@ function SecurityContent(): ReactElement {
   const [accountKey, setAccountKey] = useState("");
   const [keyError, setKeyError] = useState("");
   const [keyCopied, setKeyCopied] = useState(false);
+  const [autoLockMinutes, setAutoLockMinutes] = useState(15);
+  const [connectedOrigins, setConnectedOrigins] = useState<string[]>([]);
 
   useEffect(() => {
     (async function () {
@@ -465,6 +476,54 @@ function SecurityContent(): ReactElement {
       setOptInAnalytics(optIn);
     })();
   }, []);
+
+  const loadConnectedOrigins = useCallback(async () => {
+    try {
+      const origins: any = await postMessage({
+        type: MessageTypes.GET_CONNECTED_ORIGINS,
+      });
+      setConnectedOrigins(origins || []);
+    } catch (e) {
+      setConnectedOrigins([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    (async function () {
+      try {
+        const minutes: any = await postMessage({
+          type: MessageTypes.GET_AUTO_LOCK_MINUTES,
+        });
+        setAutoLockMinutes(minutes);
+      } catch (e) {
+        console.error(e);
+      }
+    })();
+    loadConnectedOrigins();
+  }, [loadConnectedOrigins]);
+
+  const onAutoLockChange = useCallback(
+    async (e: React.ChangeEvent<HTMLSelectElement>) => {
+      const minutes = Number(e.target.value);
+      await postMessage({
+        type: MessageTypes.SET_AUTO_LOCK_MINUTES,
+        payload: minutes,
+      });
+      setAutoLockMinutes(minutes);
+    },
+    []
+  );
+
+  const revokeOrigin = useCallback(
+    async (origin: string) => {
+      await postMessage({
+        type: MessageTypes.REVOKE_ORIGIN,
+        payload: origin,
+      });
+      await loadConnectedOrigins();
+    },
+    [loadConnectedOrigins]
+  );
 
   const updateAnalytics = useCallback(
     async (e) => {
@@ -622,6 +681,35 @@ function SecurityContent(): ReactElement {
       >
         <small>View wallet account public key (xpub).</small>
       </SettingGroup>
+      <SettingGroup
+        name="Auto-Lock"
+        selectProps={{
+          value: String(autoLockMinutes),
+          onChange: onAutoLockChange,
+          options: AUTO_LOCK_CHOICES,
+        }}
+      >
+        <small>Lock the wallet after this long without using it.</small>
+      </SettingGroup>
+      <SettingGroup name="Connected Sites">
+        <small>
+          {connectedOrigins.length
+            ? "Sites that can read your balance, address and names, and ask you to confirm transactions."
+            : "No sites are connected."}
+        </small>
+      </SettingGroup>
+      {connectedOrigins.map((origin) => (
+        <SettingGroup
+          key={origin}
+          name={origin}
+          secondaryBtnProps={{
+            children: "Disconnect",
+            onClick: () => revokeOrigin(origin),
+          }}
+        >
+          <></>
+        </SettingGroup>
+      ))}
       {/* <SettingGroup
         name="Analytics Opt-in"
         switchBtnProps={{

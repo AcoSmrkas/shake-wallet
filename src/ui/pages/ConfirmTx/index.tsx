@@ -85,7 +85,7 @@ export default function ConfirmTx(): ReactElement {
     try {
       await postMessage({
         type: MessageTypes.SUBMIT_TX,
-        payload: {txJSON},
+        payload: {hash: txJSON.hash},
       });
       await dispatch(fetchPendingTransactions());
 
@@ -102,7 +102,7 @@ export default function ConfirmTx(): ReactElement {
   const removeTx = useCallback((txJSON: Transaction|SignMessageRequest) => {
     return postMessage({
       type: MessageTypes.REJECT_TX,
-      payload: txJSON,
+      payload: {hash: txJSON.hash},
     });
   }, []);
 
@@ -117,6 +117,7 @@ export default function ConfirmTx(): ReactElement {
       <RegularView className="confirm-tx">
         <RegularViewHeader>Signature Request</RegularViewHeader>
         <RegularViewContent>
+          {pendingTx.origin && <RequestOrigin origin={pendingTx.origin} />}
           {
             pendingTx.data.address && (
               <Input
@@ -173,6 +174,7 @@ export default function ConfirmTx(): ReactElement {
         {actionToTitle[action] || "Send Raw Transaction"}
       </RegularViewHeader>
       <RegularViewContent>
+        {pendingTx.origin && <RequestOrigin origin={pendingTx.origin} />}
         <ConfirmContent hash={pendingTXHashes[currentIndex]} />
         <TxExtras hash={pendingTXHashes[currentIndex]} />
         <TxDetail hash={pendingTXHashes[currentIndex]} />
@@ -197,6 +199,14 @@ export default function ConfirmTx(): ReactElement {
         </Button>
       </RegularViewFooter>
     </RegularView>
+  );
+}
+
+function RequestOrigin(props: {origin: string}): ReactElement {
+  return (
+    <div className="confirm-tx__origin">
+      Requested by <b>{props.origin}</b>
+    </div>
   );
 }
 

@@ -1,0 +1,12 @@
+.connect-request {
+  &__origin {
+    font-weight: 800;
+    word-break: break-all;
+    margin-bottom: 1rem;
+  }
+
+  ul {
+    padding-left: 1.25rem;
+    margin: .5rem 0 1rem;
+  }
+}

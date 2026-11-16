@@ -38,13 +38,13 @@ export class GenericService extends EventEmitter2 implements Service {
       // @ts-ignore
       const method = service[methodName];
 
+      // Params and responses are not logged: they include passwords,
+      // mnemonics and revealed seeds.
       try {
-        console.log({ serviceName, methodName, params });
         const response = await method.apply(service, params);
-        console.log({ serviceName, methodName, response });
         resolve(response);
-      } catch (e) {
-        console.error(e, { serviceName, methodName });
+      } catch (e: any) {
+        console.error(`${serviceName}.${methodName} failed:`, e?.message || e);
         reject(e);
       }
     });
