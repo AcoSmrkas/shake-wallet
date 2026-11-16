@@ -484,10 +484,17 @@ function ConfirmContent(props: {hash: string}): ReactElement {
               disabled
             />
           )}
+          {/* An UPDATE with no data at all (a transfer cancel, for one)
+              leaves the records alone; hsd only replaces them when the data
+              is non-empty. An empty set ("00") removes them. */}
           {action === "UPDATE" && !unreadable && !records.length && (
             <Input
               label="Records"
-              value="None. This removes all records from the name."
+              value={
+                raw
+                  ? "None. This removes all records from the name."
+                  : "Unchanged. This transaction doesn't touch the records."
+              }
               disabled
             />
           )}
