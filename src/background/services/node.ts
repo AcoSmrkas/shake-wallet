@@ -8,12 +8,21 @@ const Network = require("hsd/lib/protocol/network");
 const networkType = process.env.NETWORK_TYPE || 'main';
 
 const NAME_CACHE: string[] = [];
-const NAME_MAP: {[hash: string]: string} = {};
+const NAME_MAP: {[hash: string]: {result: string}} = {};
 
 // How far along a node's chain must be before its answers can be trusted. A
 // caught-up hsd reports exactly 1; anything materially below that is still
 // replaying history and will report balances that are simply wrong.
 const MIN_SYNC_PROGRESS = 0.999;
+
+function nameMatchesHash(name: any, hash: string): boolean {
+  if (typeof name !== "string" || typeof hash !== "string") return false;
+  try {
+    return rules.hashName(name).toString("hex") === hash.toLowerCase();
+  } catch (e) {
+    return false;
+  }
+}
 
 export default class NodeService extends GenericService {
   store: typeof DB;
@@ -144,21 +153,35 @@ export default class NodeService extends GenericService {
   }
 
   async addNameHash(name: string, hash: string) {
-    return put(this.store, `namehash-${hash}`, {result: name});
+    if (!nameMatchesHash(name, hash)) return;
+    return put(this.store, `namehash-${hash.toLowerCase()}`, {result: name});
   }
 
   async hashName(name: string) {
     return rules.hashName(name).toString("hex");
   }
 
+  // The node is not trusted to map a hash back to a name: a lying node could
+  // make a TRANSFER or UPDATE of a valuable name display as some other name.
+  // Only an answer that hashes back to the requested hash is returned or
+  // cached. Cached entries are checked too, so a bad entry written by an
+  // older version is dropped instead of served forever.
   async getNameByHash(hash: string) {
+    if (typeof hash !== "string" || !/^[0-9a-fA-F]{64}$/.test(hash)) {
+      return {result: null, error: {message: "Invalid name hash."}};
+    }
+
+    hash = hash.toLowerCase();
+
     if (NAME_MAP[hash]) return NAME_MAP[hash];
 
     const cachedEntry = await get(this.store, `namehash-${hash}`);
-    if (cachedEntry) return cachedEntry;
+    if (cachedEntry && nameMatchesHash(cachedEntry.result, hash)) {
+      return cachedEntry;
+    }
 
     const headers = await this.getHeaders();
-    const name = await this.fetch(null, {
+    const resp = await this.fetch(null, {
       method: "POST",
       headers: headers,
       body: JSON.stringify({
@@ -166,6 +189,20 @@ export default class NodeService extends GenericService {
         params: [hash],
       }),
     });
+
+    const result = resp && resp.result;
+
+    if (!nameMatchesHash(result, hash)) {
+      if (result != null) {
+        console.error(`Node returned a name that does not match hash ${hash}.`);
+      }
+      return {
+        result: null,
+        error: (resp && resp.error) || {message: "Name does not match hash."},
+      };
+    }
+
+    const name = {result};
 
     await put(this.store, `namehash-${hash}`, name);
     NAME_CACHE.push(hash);

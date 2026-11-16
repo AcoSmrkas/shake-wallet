@@ -3,7 +3,15 @@ import "./update-tx.scss";
 import {useQueuedTXByHash} from "@src/ui/ducks/queue";
 import {RegularView, RegularViewContent, RegularViewFooter, RegularViewHeader} from "@src/ui/components/RegularView";
 import Button, {ButtonType} from "@src/ui/components/Button";
-import {getTXAction, getTXNameHash, getTXRecipient, getTXRecords, getTXValue} from "@src/util/transaction";
+import {
+  getTXAction,
+  getTXNameHash,
+  getTXRecipient,
+  getTXRecipients,
+  getTXRecords,
+  getTXTransferRecipients,
+  getTXValue,
+} from "@src/util/transaction";
 import {useWalletBalance} from "@src/ui/ducks/wallet";
 import isValidAddress from "@src/util/address";
 import postMessage from "@src/util/postMessage";
@@ -14,6 +22,9 @@ import MaxIcon from "@src/static/icons/max.svg";
 import Select from "@src/ui/components/Select";
 import {toASCII, toUnicode} from "@src/util/name";
 const {Resource} = require('hsd/lib/dns/resource');
+const Address = require("hsd/lib/primitives/address");
+const Network = require("hsd/lib/protocol/network");
+const networkType = process.env.NETWORK_TYPE || "main";
 
 type Props = {
   hash: string;
@@ -39,6 +50,10 @@ export default function UpdateTx(props: Props): ReactElement {
       return <UpdateRegister {...props} />;
     case 'UPDATE':
       return <UpdateUpdate {...props} />;
+    case 'RENEW':
+    case 'TRANSFER':
+    case 'FINALIZE':
+      return <UpdateNameAction {...props} action={action} />;
     default:
       return <UpdateRaw {...props} />;
   }
@@ -60,7 +75,10 @@ const FEE_TO_FEE_TYPE: {[k: string]: 'slow' | 'standard' | 'fast'} = {
 function UpdateSend(props: Props): ReactElement {
   const pendingTx = useQueuedTXByHash(props.hash);
 
-  const [amount, setAmount] = useState<number>(+fromDollaryDoos(Math.abs(getTXValue(pendingTx)), 6));
+  // ConfirmTx only offers Edit on a send with exactly one recipient.
+  const [amount, setAmount] = useState<number>(
+    +fromDollaryDoos(getTXRecipients(pendingTx)[0]?.value || 0, 6)
+  );
   const [fee, setFee] = useState<number>(FEE_TYPE_TO_OPT.standard);
   const [feeType, _setFeeType] = useState<'slow' | 'standard' | 'fast'>("standard");
   const [address, setAddress] = useState(getTXRecipient(pendingTx));
@@ -303,7 +321,7 @@ function UpdateBid(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending || !bidAmount || bidAmount < 0}
+          disabled={sending || !name || !bidAmount || bidAmount < 0}
           onClick={addTX}
           loading={sending}
         >
@@ -415,7 +433,7 @@ function UpdateOpen(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending}
+          disabled={sending || !name}
           onClick={addTX}
           loading={sending}
         >
@@ -515,7 +533,7 @@ function UpdateReveal(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending}
+          disabled={sending || !name}
           onClick={addTX}
           loading={sending}
         >
@@ -616,7 +634,7 @@ function UpdateRedeem(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending}
+          disabled={sending || !name}
           onClick={addTX}
           loading={sending}
         >
@@ -844,13 +862,53 @@ function UpdateUpdate(props: Props): ReactElement {
   );
 }
 
-function UpdateRaw(props: Props): ReactElement {
-  const pendingTx = useQueuedTXByHash(props.hash);
+const NAME_ACTION_INFO: {
+  [action: string]: {title: string; type: MessageTypes};
+} = {
+  RENEW: {title: 'Send Renewal', type: MessageTypes.CREATE_RENEW},
+  TRANSFER: {title: 'Send Transfer', type: MessageTypes.CREATE_TRANSFER},
+  FINALIZE: {title: 'Send Finalize', type: MessageTypes.CREATE_FINALIZE},
+};
 
+// RENEW, TRANSFER and FINALIZE are rebuilt from the name (and, for a
+// transfer, its destination) with the wallet's own create functions, the same
+// way the original was built. Re-funding the old TX JSON instead keeps the old
+// change and fee and only adds to them.
+function UpdateNameAction(props: Props & {action: string}): ReactElement {
+  const pendingTx = useQueuedTXByHash(props.hash);
+  const nameHash = getTXNameHash(pendingTx);
+  const info = NAME_ACTION_INFO[props.action];
+  const [name, setName] = useState('');
   const [fee, setFee] = useState<number>(FEE_TYPE_TO_OPT.standard);
   const [feeType, _setFeeType] = useState<'slow' | 'standard' | 'fast'>("standard");
   const [sending, setSending] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+
+  let transferAddress = '';
+  if (props.action === 'TRANSFER') {
+    const transfer = getTXTransferRecipients(pendingTx)[0];
+    try {
+      if (transfer) {
+        transferAddress = Address.fromHash(
+          Buffer.from(transfer.hash, 'hex'),
+          transfer.version,
+        ).toString(Network.get(networkType));
+      }
+    } catch (e) {
+      transferAddress = '';
+    }
+  }
+
+  useEffect(() => {
+    (async () => {
+      const {result} = await postMessage({
+        type: MessageTypes.GET_NAME_BY_HASH,
+        payload: nameHash,
+      });
+
+      setName(typeof result === 'string' ? toUnicode(result) : '');
+    })()
+  }, [nameHash]);
 
   const onChangeFeeOption = useCallback((e) => {
     _setFeeType(e.target.value);
@@ -860,13 +918,16 @@ function UpdateRaw(props: Props): ReactElement {
 
   const addTX = useCallback(async () => {
     setSending(true);
+    setErrorMessage('');
     try {
+      const payload: {name: string; rate: number; address?: string} = {
+        name: toASCII(name),
+        rate: +toDollaryDoos(fee),
+      };
+      if (props.action === 'TRANSFER') payload.address = transferAddress;
       const tx = await postMessage({
-        type: MessageTypes.CREATE_TX,
-        payload: {
-          ...pendingTx,
-          rate: +toDollaryDoos(fee),
-        }
+        type: info.type,
+        payload,
       });
       await postMessage({
         type: MessageTypes.UPDATE_TX_FROM_QUEUE,
@@ -880,14 +941,29 @@ function UpdateRaw(props: Props): ReactElement {
       setErrorMessage(e.message);
     }
     setSending(false);
-  }, [fee]);
+  }, [fee, name, transferAddress, props.action]);
 
   return (
     <RegularView>
       <RegularViewHeader>
-        Send Raw Transaction
+        {info.title}
       </RegularViewHeader>
       <RegularViewContent>
+        <Input
+          className="send-tx__input"
+          label="TLD"
+          value={name}
+          disabled
+        />
+        {props.action === 'TRANSFER' && (
+          <Input
+            className="send-tx__input"
+            label="Recipient Address"
+            value={transferAddress}
+            spellCheck={false}
+            disabled
+          />
+        )}
         <div className="send-tx__select">
           <div className="send-tx__select__label">Network Fee</div>
           <div className="send-tx__select__content">
@@ -917,11 +993,35 @@ function UpdateRaw(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending}
+          disabled={sending || !name || (props.action === 'TRANSFER' && !transferAddress)}
           onClick={addTX}
           loading={sending}
         >
           Next
+        </Button>
+      </RegularViewFooter>
+    </RegularView>
+  );
+}
+
+// ConfirmTx only offers Edit for txs one of the screens above can rebuild.
+// Anything else lands here. Re-funding the old JSON is not offered: it keeps
+// the old change and fee and only adds another input and change output.
+function UpdateRaw(props: Props): ReactElement {
+  return (
+    <RegularView>
+      <RegularViewHeader>
+        Edit Transaction
+      </RegularViewHeader>
+      <RegularViewContent>
+        <small>This transaction cannot be edited. Reject it and create it again instead.</small>
+      </RegularViewContent>
+      <RegularViewFooter>
+        <Button
+          btnType={ButtonType.secondary}
+          onClick={props.onCancel}
+        >
+          Back
         </Button>
       </RegularViewFooter>
     </RegularView>
