@@ -99,7 +99,14 @@ enum MessageTypes {
   SEND_UPDATE = "send_update",
   SEND_ROSEN_BRIDGE_DATA = "send_rosen_bridge_data",
 
-  POPUP_LOADED = "popup_loaded",
+  // dApp permissions and auto-lock (extension pages only)
+  GET_PENDING_CONNECT = "get_pending_connect",
+  APPROVE_CONNECT = "approve_connect",
+  REJECT_CONNECT = "reject_connect",
+  GET_CONNECTED_ORIGINS = "get_connected_origins",
+  REVOKE_ORIGIN = "revoke_origin",
+  GET_AUTO_LOCK_MINUTES = "get_auto_lock_minutes",
+  SET_AUTO_LOCK_MINUTES = "set_auto_lock_minutes",
 }
 
 export default MessageTypes;

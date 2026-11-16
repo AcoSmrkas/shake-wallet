@@ -51,7 +51,7 @@ export default function ConfirmLedger(): ReactElement {
         setIsLoading(true);
         await postMessage({
           type: MessageTypes.USE_LEDGER_PROXY,
-          payload: txJSON,
+          payload: {hash: txJSON.hash},
         });
       } catch (e: any) {
         setIsLoading(false);
@@ -68,7 +68,7 @@ export default function ConfirmLedger(): ReactElement {
     async (txJSON: Transaction | SignMessageRequest) => {
       await postMessage({
         type: MessageTypes.REJECT_TX,
-        payload: txJSON,
+        payload: {hash: txJSON.hash},
       });
       setErrorMessage("");
       dispatch(ledgerConnectHide());

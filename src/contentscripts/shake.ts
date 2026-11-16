@@ -409,6 +409,9 @@ async function post(message: MessageAction) {
 }
 
 window.addEventListener('message', (event) => {
+  // Replies come from the content script in this same window. Ignore anything
+  // another frame posts here, or it could forge wallet responses.
+  if (event.source !== window) return;
   const data = event.data;
   if (data && data.target === 'shake-injectedscript') {
     if (!promises[data.nonce]) return;

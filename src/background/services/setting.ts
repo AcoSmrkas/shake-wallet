@@ -10,6 +10,11 @@ const ASSIGNED_HOST_DB_KEY = "assigned_default_host";
 const ANALYTICS_OPT_IN_KEY = "analytics_opt_in_key";
 const MULTI_ACCOUNTS_ENABLED_KEY = "multi_accounts_enabled_key";
 const EXPLORER_KEY = "explorer_key";
+const CONNECTED_ORIGINS_KEY = "connected_origins";
+const AUTO_LOCK_MINUTES_KEY = "auto_lock_minutes";
+
+export const AUTO_LOCK_OPTIONS = [1, 5, 15, 30, 60, 240];
+export const DEFAULT_AUTO_LOCK_MINUTES = 15;
 
 // Community-hosted nodes we ship as defaults. One is assigned per install to
 // spread load; the choice is sticky so a rescan cannot straddle two hosts with
@@ -118,6 +123,52 @@ class SettingService extends GenericService {
     const explorer = await get(this.store, EXPLORER_KEY);
     if (!explorer) return EXPLORERS[0];
     return JSON.parse(explorer);
+  };
+
+  // Web origins the user approved through shake.connect().
+  getConnectedOrigins = async (): Promise<string[]> => {
+    const list = await get(this.store, CONNECTED_ORIGINS_KEY);
+    return Array.isArray(list) ? list.filter((o) => typeof o === "string") : [];
+  };
+
+  isOriginConnected = async (origin: string): Promise<boolean> => {
+    if (!origin) return false;
+    return (await this.getConnectedOrigins()).includes(origin);
+  };
+
+  addConnectedOrigin = async (origin: string) => {
+    const origins = await this.getConnectedOrigins();
+    if (!origins.includes(origin)) {
+      origins.push(origin);
+      await put(this.store, CONNECTED_ORIGINS_KEY, origins);
+    }
+    return true;
+  };
+
+  removeConnectedOrigin = async (origin: string) => {
+    const origins = await this.getConnectedOrigins();
+    await put(
+      this.store,
+      CONNECTED_ORIGINS_KEY,
+      origins.filter((o) => o !== origin)
+    );
+    return true;
+  };
+
+  getAutoLockMinutes = async (): Promise<number> => {
+    const minutes = Number(await get(this.store, AUTO_LOCK_MINUTES_KEY));
+    return AUTO_LOCK_OPTIONS.includes(minutes)
+      ? minutes
+      : DEFAULT_AUTO_LOCK_MINUTES;
+  };
+
+  setAutoLockMinutes = async (minutes: number) => {
+    const value = Number(minutes);
+    if (!AUTO_LOCK_OPTIONS.includes(value)) {
+      throw new Error("Unsupported auto-lock time.");
+    }
+    await put(this.store, AUTO_LOCK_MINUTES_KEY, value);
+    return true;
   };
 
   async start() {

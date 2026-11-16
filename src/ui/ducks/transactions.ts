@@ -54,6 +54,9 @@ export type SignMessageRequest = {
   };
   bid: undefined;
   height: 0;
+  // Set by the background on requests that came from a web page.
+  origin?: string;
+  requestId?: string;
 }
 
 export type Transaction = {
@@ -71,6 +74,9 @@ export type Transaction = {
   tx: string;
   bid?: number;
   blind?: number;
+  // Set by the background on requests that came from a web page.
+  origin?: string;
+  requestId?: string;
 };
 
 export type TxInput = {

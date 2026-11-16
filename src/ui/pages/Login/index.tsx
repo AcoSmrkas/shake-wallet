@@ -36,8 +36,11 @@ export default function Login(props: Props): ReactElement {
 
     try {
       await dispatch(unlockWallet(password));
-    } catch (e) {
-      setErrorMessage("Wrong password.");
+    } catch (e: any) {
+      const message = e?.message || "";
+      setErrorMessage(
+        /^Too many failed attempts/.test(message) ? message : "Wrong password."
+      );
     }
 
     setLoading(false);

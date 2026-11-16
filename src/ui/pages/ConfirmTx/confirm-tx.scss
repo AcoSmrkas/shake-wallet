@@ -96,3 +96,9 @@
     margin: .5rem 0;
   }
 }
+
+.confirm-tx__origin {
+  @extend %small-font;
+  margin-bottom: 1rem;
+  word-break: break-all;
+}

@@ -34,6 +34,7 @@ import EditRecords from "@src/ui/pages/EditRecords";
 import ConfirmLedger from "@src/ui/pages/ConfirmLedger";
 import CreateAccount from "@src/ui/pages/CreateAccount";
 import AccountInfo from "@src/ui/pages/AccountInfo";
+import ConnectRequest, {PendingConnect} from "@src/ui/pages/ConnectRequest";
 
 export default function Popup(): ReactElement {
   const dispatch = useDispatch();
@@ -44,12 +45,18 @@ export default function Popup(): ReactElement {
   const ledgerConnect = useLedgerConnect();
   const [loading, setLoading] = useState(true);
   const [darkTheme, setDarkTheme] = useState(true);
+  const [pendingConnect, setPendingConnect] = useState<PendingConnect | null>(null);
 
   const theme = darkTheme ? "theme--dark" : "theme--default";
 
+  // A site waiting on shake.connect() is answered here once the wallet is
+  // unlocked.
   useEffect(() => {
-    postMessage({type: MessageTypes.POPUP_LOADED});
-  }, []);
+    if (locked) return;
+    postMessage({type: MessageTypes.GET_PENDING_CONNECT})
+      .then((req: any) => setPendingConnect(req || null))
+      .catch(() => setPendingConnect(null));
+  }, [locked]);
 
   useEffect(() => {
     (async () => {
@@ -97,6 +104,18 @@ export default function Popup(): ReactElement {
       <div className={`popup__loading ${theme}`}>
         <Icon url={ShakeMoveIcon} size={4} />
         <small>Initializing...</small>
+      </div>
+    );
+  }
+
+  if (initialized && !locked && pendingConnect) {
+    return (
+      <div className={`popup ${theme}`}>
+        <AppHeader />
+        <ConnectRequest
+          request={pendingConnect}
+          onDone={() => setPendingConnect(null)}
+        />
       </div>
     );
   }

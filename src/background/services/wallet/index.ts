@@ -99,6 +99,9 @@ class WalletService extends GenericService {
   store: typeof DB;
 
   private passphrase: string | undefined;
+  private failedUnlocks = 0;
+  private unlockBlockedUntil = 0;
+  private unlockInFlight = false;
 
   constructor() {
     super();
@@ -118,16 +121,52 @@ class WalletService extends GenericService {
   }
 
   lockWallet = async () => {
-    const wallet = await this.wdb.get(this.selectedID);
-    await wallet.lock();
-    this.emit("locked");
     this.passphrase = undefined;
     this.locked = true;
+    const wallet = await this.wdb.get(this.selectedID);
+    if (wallet) await wallet.lock();
+    this.emit("locked");
+    // The popup may be open (auto-lock); send it to the login screen.
+    this.pushState();
+  };
+
+  // Every password check goes through here. After a few wrong guesses each
+  // further attempt waits longer, up to five minutes. Attempts are serialized
+  // so parallel guesses cannot skip the wait.
+  _withPasswordBackoff = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const now = Date.now();
+
+    if (now < this.unlockBlockedUntil) {
+      const seconds = Math.ceil((this.unlockBlockedUntil - now) / 1000);
+      throw new Error(`Too many failed attempts. Try again in ${seconds}s.`);
+    }
+
+    if (this.unlockInFlight) {
+      throw new Error("A password check is already in progress.");
+    }
+
+    this.unlockInFlight = true;
+
+    try {
+      const result = await fn();
+      this.failedUnlocks = 0;
+      this.unlockBlockedUntil = 0;
+      return result;
+    } catch (e) {
+      this.failedUnlocks++;
+      if (this.failedUnlocks >= 3) {
+        const seconds = Math.min(2 ** (this.failedUnlocks - 3) * 5, 300);
+        this.unlockBlockedUntil = Date.now() + seconds * 1000;
+      }
+      throw e;
+    } finally {
+      this.unlockInFlight = false;
+    }
   };
 
   unlockWallet = async (password: string) => {
     const wallet = await this.wdb.get(this.selectedID);
-    await wallet.unlock(password, ONE_MINUTE);
+    await this._withPasswordBackoff(() => wallet.unlock(password, ONE_MINUTE));
     this.passphrase = password;
     this.locked = false;
     await wallet.lock();
@@ -620,7 +659,7 @@ class WalletService extends GenericService {
       };
 
       const mk = new MasterKey(parsedData);
-      await mk.unlock(passphrase, 100);
+      await this._withPasswordBackoff(() => mk.unlock(passphrase, 100));
       return mk.mnemonic.getPhrase();
     }
   };
@@ -1892,7 +1931,12 @@ class WalletService extends GenericService {
     let txQueue = (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
     txQueue = txQueue.map((tx: any) => {
       if (tx.hash === opts.oldJSON.hash) {
-        return opts.txJSON;
+        // Editing a dApp request (fee, say) changes its hash; keep the tags
+        // that tie it to the waiting dApp, and never take them from the edit.
+        const {origin, requestId, ...edited} = opts.txJSON;
+        return tx.requestId
+          ? {...edited, origin: tx.origin, requestId: tx.requestId}
+          : edited;
       } else {
         return tx;
       }
@@ -1918,6 +1962,33 @@ class WalletService extends GenericService {
     await this.updateTxQueue();
   };
 
+  // Drops the queue entry of a dApp request that was rejected, closed or timed
+  // out. Matched by request id because editing the tx changes its hash.
+  removeQueuedRequest = async (requestId: string) => {
+    if (!requestId) return;
+    let txQueue = (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
+    txQueue = txQueue.filter((tx: any) => tx.requestId !== requestId);
+    await put(this.store, `tx_queue_${this.selectedID}`, txQueue);
+    await this.updateTxQueue();
+  };
+
+  // The stored queue entry is the only thing submit/reject act on, so what
+  // gets signed is what the confirmation screen showed.
+  _getQueuedTx = async (hash: string) => {
+    if (typeof hash !== "string" || !hash) {
+      throw new Error("Missing transaction hash.");
+    }
+
+    const txQueue = (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
+    const txJSON = txQueue.find((tx: any) => tx.hash === hash);
+
+    if (!txJSON) {
+      throw new Error("Transaction is no longer pending.");
+    }
+
+    return txJSON;
+  };
+
   getTxQueue = async (id?: string) => {
     const walletId = id || this.selectedID;
     const txQueue = (await get(this.store, `tx_queue_${walletId}`)) || [];
@@ -1925,9 +1996,10 @@ class WalletService extends GenericService {
     return txQueue;
   };
 
-  rejectTx = async (txJSON: any) => {
+  rejectTx = async (opts: {hash: string}) => {
+    const txJSON = await this._getQueuedTx(opts?.hash);
     await this.removeTxFromQueue(txJSON);
-    this.emit("txRejected", txJSON);
+    this.emit("txRejected", {requestId: txJSON.requestId});
     const action = getTXAction(txJSON);
     this.exec("analytics", "track", {
       name: "Reject",
@@ -1937,13 +2009,13 @@ class WalletService extends GenericService {
     });
   };
 
-  submitTx = async (opts: {
-    txJSON: Transaction | SignMessageRequest;
-    password: string;
-  }) => {
+  submitTx = async (opts: {hash: string}) => {
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
-    const action = getTXAction(opts.txJSON);
+    const txJSON: (Transaction | SignMessageRequest) & {requestId?: string} =
+      await this._getQueuedTx(opts?.hash);
+    const meta = {requestId: txJSON.requestId};
+    const action = getTXAction(txJSON);
 
     this.exec("analytics", "track", {
       name: "Submit",
@@ -1955,7 +2027,7 @@ class WalletService extends GenericService {
     let returnValue;
 
     if (wallet.watchOnly) {
-      if (opts.txJSON.method === SIGN_MESSAGE_WITH_NAME_METHOD) {
+      if (txJSON.method === SIGN_MESSAGE_WITH_NAME_METHOD) {
         await pushMessage(
           ledgerConnectErr(
             "cannot sign message with name with watch-only wallet"
@@ -1964,7 +2036,7 @@ class WalletService extends GenericService {
         return;
       }
 
-      if (opts.txJSON.method === SIGN_MESSAGE_METHOD) {
+      if (txJSON.method === SIGN_MESSAGE_METHOD) {
         await pushMessage(
           ledgerConnectErr("cannot sign message with watch-only wallet")
         );
@@ -1973,38 +2045,56 @@ class WalletService extends GenericService {
 
       await pushMessage(ledgerConnectShow());
     } else {
-      if (opts.txJSON.method === SIGN_MESSAGE_WITH_NAME_METHOD) {
-        returnValue = await this.signMessageWithName(
-          opts.txJSON.data.name!,
-          opts.txJSON.data.message
-        );
+      // Reached only from the popup's Confirm button (submit_tx is refused to
+      // web pages), so the cached passphrase is used after the user confirmed
+      // this exact queue entry.
+      const passphrase = this.passphrase;
+
+      if (this.locked || !passphrase) {
+        throw new Error("Wallet is locked.");
       }
 
-      if (opts.txJSON.method === SIGN_MESSAGE_METHOD) {
-        returnValue = await this.signMessage(
-          opts.txJSON.data.address!,
-          opts.txJSON.data.message
-        );
-      }
+      this.emit("txSubmitting", meta);
 
-      if (!opts.txJSON.method) {
-        const latestBlockNow = await this.exec("node", "getLatestBlock");
-        this.wdb.height = latestBlockNow.height;
-
-        const mtx = MTX.fromJSON(opts.txJSON);
-
-        try {
-          const tx = await wallet.sendMTX(mtx, this.passphrase);
-          await this.exec("node", "sendRawTransaction", tx.toHex());
-          returnValue = tx.getJSON(this.network);
-        } catch (e) {
-          console.error('[Submit TX] Error:', e);
-          throw e;
+      try {
+        if (txJSON.method === SIGN_MESSAGE_WITH_NAME_METHOD) {
+          returnValue = await this.signMessageWithName(
+            txJSON.data.name!,
+            txJSON.data.message,
+            passphrase
+          );
         }
+
+        if (txJSON.method === SIGN_MESSAGE_METHOD) {
+          returnValue = await this.signMessage(
+            txJSON.data.address!,
+            txJSON.data.message,
+            passphrase
+          );
+        }
+
+        if (!txJSON.method) {
+          const latestBlockNow = await this.exec("node", "getLatestBlock");
+          this.wdb.height = latestBlockNow.height;
+
+          const mtx = MTX.fromJSON(txJSON);
+
+          try {
+            const tx = await wallet.sendMTX(mtx, passphrase);
+            await this.exec("node", "sendRawTransaction", tx.toHex());
+            returnValue = tx.getJSON(this.network);
+          } catch (e) {
+            console.error('[Submit TX] Error:', e);
+            throw e;
+          }
+        }
+      } catch (e: any) {
+        this.emit("txSubmitFailed", {...meta, message: e?.message});
+        throw e;
       }
 
-      await this.removeTxFromQueue(opts.txJSON);
-      this.emit("txAccepted", returnValue);
+      await this.removeTxFromQueue(txJSON);
+      this.emit("txAccepted", returnValue, meta);
       return returnValue;
     }
   };
@@ -2414,10 +2504,12 @@ class WalletService extends GenericService {
     throw new Error("name or address must be present");
   };
 
+  // Callers pass the passphrase explicitly: submitTx after the user confirmed a
+  // queued request, or signMessageWithNameDirect for the in-wallet form.
   signMessage = async (
     address: string,
     msg: string,
-    password?: string
+    passphrase: string
   ): Promise<string> => {
     if (!address || !msg) {
       throw new Error(
@@ -2427,10 +2519,6 @@ class WalletService extends GenericService {
 
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
-
-    // The cached passphrase lives only in the background worker's memory, which
-    // Chrome tears down when idle. Callers may pass the password explicitly.
-    const passphrase = password || this.passphrase;
 
     if (!passphrase) {
       throw new Error("Wallet is locked. Enter your password to sign.");
@@ -2462,7 +2550,7 @@ class WalletService extends GenericService {
   signMessageWithName = async (
     name: string,
     msg: string,
-    password?: string
+    passphrase: string
   ): Promise<string> => {
     if (!name || !msg) {
       throw new Error(
@@ -2474,8 +2562,6 @@ class WalletService extends GenericService {
 
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
-
-    const passphrase = password || this.passphrase;
 
     if (!passphrase) {
       throw new Error("Wallet is locked. Enter your password to sign.");
@@ -2502,6 +2588,35 @@ class WalletService extends GenericService {
     } finally {
       await wallet.lock();
     }
+  };
+
+  // The Settings sign form. The user is inside the wallet and asked for this
+  // signature, so the session passphrase may stand in for a typed password
+  // while the wallet is unlocked. A typed password goes through the backoff.
+  signMessageWithNameDirect = async (
+    name: string,
+    msg: string,
+    password?: string
+  ): Promise<string> => {
+    if (password) {
+      // Check the password on its own so name lookup errors do not count as
+      // failed guesses.
+      const wallet = await this.wdb.get(this.selectedID);
+      await this._withPasswordBackoff(async () => {
+        try {
+          await wallet.unlock(password, ONE_MINUTE);
+        } finally {
+          await wallet.lock();
+        }
+      });
+      return this.signMessageWithName(name, msg, password);
+    }
+
+    if (this.locked || !this.passphrase) {
+      throw new Error("Wallet is locked. Enter your password to sign.");
+    }
+
+    return this.signMessageWithName(name, msg, this.passphrase);
   };
 
   async shouldContinue() {
@@ -2836,17 +2951,19 @@ class WalletService extends GenericService {
     }
   }
 
-  useLedgerProxy = async (txJSON: any) => {
+  useLedgerProxy = async (opts: {hash: string}) => {
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
-    const mtx = MTX.fromJSON(txJSON);
+    const txJSON = await this._getQueuedTx(opts?.hash);
 
-    let res, extra;
-    if (!Array.isArray(txJSON)) {
-      res = txJSON;
-    } else {
-      [res, extra] = txJSON;
+    if (txJSON.method) {
+      throw new Error("Ledger cannot sign messages.");
     }
+
+    const meta = {requestId: txJSON.requestId};
+    const mtx = MTX.fromJSON(txJSON);
+    const res = txJSON;
+    let extra: any;
 
     // // Prepare extra TX data for Ledger.
     // // Unfortunately the MTX returned from the wallet.create____()
@@ -2930,6 +3047,8 @@ class WalletService extends GenericService {
       throw new Error("Device not connected.");
     }
 
+    this.emit("txSubmitting", meta);
+
     try {
       await device.open();
       const ledger = new LedgerHSD({device, network: this.network});
@@ -2958,11 +3077,12 @@ class WalletService extends GenericService {
 
       const json = retMtx.getJSON(this.network);
       await this.removeTxFromQueue(txJSON);
-      this.emit("txAccepted", json);
+      this.emit("txAccepted", json, meta);
 
       return json;
     } catch (e: any) {
       console.error("error:", e.message);
+      this.emit("txSubmitFailed", {...meta, message: e.message});
       await pushMessage(ledgerConnectErr(e.message));
     } finally {
       if (device) {
@@ -3032,10 +3152,29 @@ class WalletService extends GenericService {
       this.selectedID = walletIDs.filter((id) => id !== "primary")[0];
     }
 
+    // A fresh worker has no dApp waiting on anything. Queue entries left by
+    // dApp requests from a previous worker would be confirmed out of context.
+    await this._dropOrphanedDappRequests();
+
     this.checkForRescan().catch((e) =>
       console.error("checkForRescan failed:", e)
     );
     await this.initPoller();
+  }
+
+  async _dropOrphanedDappRequests() {
+    try {
+      const ids = await this.getWalletIDs();
+      for (const id of ids) {
+        const txQueue = (await get(this.store, `tx_queue_${id}`)) || [];
+        const kept = txQueue.filter((tx: any) => !tx.requestId);
+        if (kept.length !== txQueue.length) {
+          await put(this.store, `tx_queue_${id}`, kept);
+        }
+      }
+    } catch (e) {
+      console.error("Failed to clear stale dApp requests:", e);
+    }
   }
 
   async stop() {
