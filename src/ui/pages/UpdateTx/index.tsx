@@ -209,12 +209,14 @@ function UpdateBid(props: Props): ReactElement {
   const pendingTx = useQueuedTXByHash(props.hash);
   const nameHash = getTXNameHash(pendingTx);
   const [name, setName] = useState('');
+  // Older queue entries may hold the bid as a string.
+  const queuedBid = Number(pendingTx.bid) || 0;
   const [bidAmount, setBidAmount] = useState<number>(
-    pendingTx.bid || +fromDollaryDoos(Math.abs(getTXValue(pendingTx)), 6)
+    queuedBid || +fromDollaryDoos(Math.abs(getTXValue(pendingTx)), 6)
   );
   const [blindAmount, setBlindAmount] = useState<number>(
-    pendingTx.bid
-      ? +fromDollaryDoos(Math.abs(getTXValue(pendingTx)), 6) - pendingTx.bid
+    queuedBid
+      ? +fromDollaryDoos(Math.abs(getTXValue(pendingTx)), 6) - queuedBid
       : 0
   );
   const [fee, setFee] = useState<number>(FEE_TYPE_TO_OPT.standard);

@@ -544,9 +544,13 @@ export function canRebuildTx(tx: Transaction|SignMessageRequest): boolean {
 
   if (action === 'REGISTER' || action === 'UPDATE') {
     // The edit screen resends the queued resource bytes unchanged, so they
-    // only need to pass the same check createUpdate applies to them.
+    // only need to pass the same check createUpdate applies to them. An
+    // UPDATE with no data at all is a transfer cancel, which createUpdate
+    // can't rebuild (the name's coin is a TRANSFER, not a registered name).
+    const raw = getTXRecords(tx);
+    if (action === 'UPDATE' && !raw) return false;
     try {
-      resourceFromHex(getTXRecords(tx));
+      resourceFromHex(raw);
     } catch (e) {
       return false;
     }

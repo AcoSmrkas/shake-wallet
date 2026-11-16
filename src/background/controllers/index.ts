@@ -499,12 +499,19 @@ export const dappControllers: {[type: string]: Controller} = {
   ),
 
   [MessageTypes.SEND_BID]: dappQueuedRequest("Shake Bid", async (app, payload) => {
+    // Pages may pass strings. Store numbers, since the edit screen adds the
+    // bid to the blind and a string would be concatenated instead.
+    const amount = Number(payload.amount);
+    const lockup = Number(payload.lockup);
+    if (!Number.isFinite(amount) || !Number.isFinite(lockup) || amount < 0 || lockup < amount) {
+      throw new Error("Invalid bid or lockup amount.");
+    }
     const tx = await app.exec("wallet", "createBid", {
       name: payload.name,
-      amount: payload.amount,
-      lockup: payload.lockup,
+      amount,
+      lockup,
     });
-    return {...tx, bid: payload.amount};
+    return {...tx, bid: amount};
   }),
 
   // sendReveal and sendRedeem post the name itself (or null for all names).

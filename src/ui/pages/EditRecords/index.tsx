@@ -68,6 +68,18 @@ export default function EditRecords(): ReactElement {
     [history, name]
   );
 
+  // Editing sends nothing to the background until save, so without this the
+  // inactivity lock could fire mid-edit and drop the unsaved rows. Any
+  // message from an extension page counts as activity; the background
+  // throttles it.
+  const lastKeepAlive = useRef(0);
+  useEffect(() => {
+    const now = Date.now();
+    if (now - lastKeepAlive.current < 30 * 1000) return;
+    lastKeepAlive.current = now;
+    postMessage({type: MessageTypes.GET_WALLET_STATE}).catch(() => {});
+  }, [drafts]);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
