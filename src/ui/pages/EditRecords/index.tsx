@@ -23,29 +23,20 @@ import postMessage from "@src/util/postMessage";
 import MessageTypes from "@src/util/messageTypes";
 import {isNameExpired} from "@src/util/name";
 import {
-  decodeRecords,
+  decodeResource,
   draftToRecord,
   emptyDraft,
-  encodedHex,
-  encodedSize,
+  encodeRecordSet,
+  encodeWire,
+  LoadedRecord,
   MAX_RESOURCE_SIZE,
   RECORD_TYPES,
   RecordDraft,
   RecordTypeName,
   recordToDraft,
+  WireRecord,
 } from "@src/util/records";
-import {UpdateRecordType} from "@src/contentscripts/shake";
 import "./edit-records.scss";
-
-const TYPE_HINTS: {[k in RecordTypeName]: string} = {
-  NS: "Nameserver for this name",
-  GLUE4: "Nameserver with its IPv4 address",
-  GLUE6: "Nameserver with its IPv6 address",
-  DS: "DNSSEC delegation signer",
-  TXT: "Text strings",
-  SYNTH4: "Nameserver at an IPv4 address",
-  SYNTH6: "Nameserver at an IPv6 address",
-};
 
 type LoadState = "loading" | "loaded" | "error";
 
@@ -57,6 +48,10 @@ export default function EditRecords(): ReactElement {
   const history = useHistory();
   const [loadState, setLoadState] = useState<LoadState>("loading");
   const [loadError, setLoadError] = useState("");
+  // The resource exactly as the node returned it, sent with the update so the
+  // background can refuse it if the records changed in the meantime.
+  const [loadedHex, setLoadedHex] = useState("");
+  // The loaded set as this page encodes it, to tell whether anything changed.
   const [originalHex, setOriginalHex] = useState<string | null>(null);
   const [originalCount, setOriginalCount] = useState(0);
   const [drafts, setDrafts] = useState<RecordDraft[]>([]);
@@ -100,17 +95,18 @@ export default function EditRecords(): ReactElement {
         if (!UPDATABLE_COVENANTS.includes(domain.ownerCovenantType || "")) {
           throw new Error("Records can only be edited on a registered name this wallet owns.");
         }
-        let records: UpdateRecordType[];
+        let loaded: LoadedRecord[];
         try {
-          records = decodeRecords(domain.data);
+          loaded = decodeResource(domain.data);
         } catch (e: any) {
           throw new Error(
             `This wallet can't read all of the current records (${e.message}) and saving would drop them.`
           );
         }
-        setDrafts(records.map(recordToDraft));
-        setOriginalHex(encodedHex(records));
-        setOriginalCount(records.length);
+        setDrafts(loaded.map(recordToDraft));
+        setLoadedHex(domain.data);
+        setOriginalHex(encodeWire(loaded.map((l) => l.wire)).toString("hex"));
+        setOriginalCount(loaded.length);
         setLoadState("loaded");
       } catch (e: any) {
         if (cancelled) return;
@@ -124,16 +120,17 @@ export default function EditRecords(): ReactElement {
   }, [name]);
 
   const results = useMemo(() => drafts.map(draftToRecord), [drafts]);
-  const records = useMemo(
+  const wires = useMemo(
     () =>
-      results.every((r) => "record" in r)
-        ? results.map((r) => (r as {record: UpdateRecordType}).record)
+      results.every((r) => "wire" in r)
+        ? results.map((r) => (r as {wire: WireRecord}).wire)
         : null,
     [results]
   );
-  const size = records ? encodedSize(records) : null;
+  const encoded = useMemo(() => (wires ? encodeWire(wires) : null), [wires]);
+  const size = encoded ? encoded.length : null;
   const tooLarge = size !== null && size > MAX_RESOURCE_SIZE;
-  const unchanged = !!records && encodedHex(records) === originalHex;
+  const unchanged = !!encoded && encoded.toString("hex") === originalHex;
 
   const updateDraft = useCallback(
     (id: number, changes: Partial<RecordDraft>) => {
@@ -219,15 +216,19 @@ export default function EditRecords(): ReactElement {
 
   const save = useCallback(async () => {
     markTouched(drafts.map((d) => d.id));
-    if (sending || !records || tooLarge || unchanged) return;
+    if (sending || !wires || tooLarge || unchanged) return;
 
     setSending(true);
     setError("");
 
     try {
+      // Sent as bytes, so rows nobody edited go back exactly as they were
+      // read. encodeRecordSet reads the result back and throws if any record
+      // would come out different.
+      const raw = encodeRecordSet(wires).toString("hex");
       const tx = await postMessage({
         type: MessageTypes.CREATE_UPDATE,
-        payload: {name, data: {records}},
+        payload: {name, raw, originalHex: loadedHex},
       });
 
       if (!tx) {
@@ -248,7 +249,7 @@ export default function EditRecords(): ReactElement {
       setError(e.message);
       setSending(false);
     }
-  }, [sending, records, tooLarge, unchanged, name, history, drafts, markTouched]);
+  }, [sending, wires, tooLarge, unchanged, name, loadedHex, history, drafts, markTouched]);
 
   const renderFields = (draft: RecordDraft) => {
     const autoFocus = draft.id === focusId;
@@ -386,9 +387,6 @@ export default function EditRecords(): ReactElement {
         )}
         {loadState === "loaded" && (
           <>
-            <div className="edit-records__note">
-              Saving replaces every record on this name with the list below.
-            </div>
             {!drafts.length && (
               <div className="edit-records__empty">
                 {originalCount
@@ -399,6 +397,8 @@ export default function EditRecords(): ReactElement {
             {drafts.map((draft, i) => {
               const result = results[i];
               const showError = "error" in result && touched[draft.id];
+              const warning =
+                "warning" in result && touched[draft.id] ? result.warning : "";
               return (
                 <div
                   className="edit-records__record"
@@ -415,9 +415,6 @@ export default function EditRecords(): ReactElement {
                   <div className="edit-records__record__header">
                     <div className="edit-records__record__type">
                       {draft.type}
-                      <span className="edit-records__record__hint">
-                        {TYPE_HINTS[draft.type]}
-                      </span>
                     </div>
                     <Icon
                       className="edit-records__record__remove"
@@ -432,6 +429,11 @@ export default function EditRecords(): ReactElement {
                   {showError && (
                     <div className="edit-records__record__error">
                       {(result as {error: string}).error}
+                    </div>
+                  )}
+                  {warning && (
+                    <div className="edit-records__record__warning">
+                      {warning}
                     </div>
                   )}
                 </div>
