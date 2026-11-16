@@ -79,6 +79,14 @@
 
       &__label {
         font-weight: 600;
+        flex: 1 1 auto;
+      }
+
+      &__action {
+        @extend %lite-font;
+        @extend %clickable;
+        color: variables.$primary-blue;
+        font-weight: 600;
       }
     }
   }

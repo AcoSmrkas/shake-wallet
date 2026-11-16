@@ -481,6 +481,13 @@ function ConfirmContent(props: {hash: string}): ReactElement {
               disabled
             />
           )}
+          {action === "UPDATE" && !bindFormattedRecords.length && (
+            <Input
+              label="Records"
+              value="None. This removes all records from the name."
+              disabled
+            />
+          )}
         </>
       );
     default:

@@ -720,6 +720,12 @@ class WalletService extends GenericService {
     const {result} = res || {};
     const {info} = result || {};
 
+    // getnameinfo returns no info for a name it doesn't know, or one that has
+    // expired.
+    if (!info) {
+      throw new Error("The node has no record of this name. It may have expired.");
+    }
+
     const {owner} = info;
     const coin = await wallet.getCoin(
       Buffer.from(owner.hash, "hex"),

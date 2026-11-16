@@ -17,6 +17,7 @@ import {
 import MessageTypes from "@src/util/messageTypes";
 import postMessage from "@src/util/postMessage";
 import {useCurrentBlockHeight} from "@src/ui/ducks/node";
+import {isNameExpired} from "@src/util/name";
 const Network = require("hsd/lib/protocol/network");
 const networkType = process.env.NETWORK_TYPE || "main";
 
@@ -25,6 +26,9 @@ const TRANSFERABLE_COVENANTS = ["REGISTER", "UPDATE", "RENEW", "FINALIZE"];
 // Covenant states from which an owned name can be renewed (same set hsd's
 // wallet.makeRenewal accepts).
 const RENEWABLE_COVENANTS = ["REGISTER", "UPDATE", "RENEW", "FINALIZE"];
+// Covenant states from which an owned name's records can be updated (same set
+// createUpdate accepts).
+const UPDATABLE_COVENANTS = ["REGISTER", "UPDATE", "RENEW", "FINALIZE"];
 
 export default function DomainPage(): ReactElement {
   const {name} = useParams<{name: string}>();
@@ -82,6 +86,11 @@ export default function DomainPage(): ReactElement {
   const renewReadyHeight = domain.renewal + network.names.treeInterval;
   const canRenew = height > 0 && height >= renewReadyHeight;
   const blocksUntilRenew = Math.max(0, renewReadyHeight - height);
+
+  const canEditRecords =
+    !pendingCovenant &&
+    !isNameExpired(domain) &&
+    UPDATABLE_COVENANTS.includes(domain?.ownerCovenantType || "");
 
   return (
     <div className="domain-page">
@@ -177,6 +186,14 @@ export default function DomainPage(): ReactElement {
             <div className="domain-page__records-group__header__label">
               Root Zone DNS
             </div>
+            {canEditRecords && (
+              <div
+                className="domain-page__records-group__header__action"
+                onClick={() => history.push(`/domains/${name}/records`)}
+              >
+                Edit
+              </div>
+            )}
           </div>
           {!records.length && (
             <div className="domain-page__record">

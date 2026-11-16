@@ -30,6 +30,7 @@ import {useTXQueue} from "@src/ui/ducks/queue";
 import {fetchMultiAccountsEnabled, fetchExplorer} from "@src/ui/ducks/app";
 import Settings from "@src/ui/pages/Settings";
 import DomainPage from "@src/ui/pages/Domain";
+import EditRecords from "@src/ui/pages/EditRecords";
 import ConfirmLedger from "@src/ui/pages/ConfirmLedger";
 import CreateAccount from "@src/ui/pages/CreateAccount";
 import AccountInfo from "@src/ui/pages/AccountInfo";
@@ -170,6 +171,9 @@ export default function Popup(): ReactElement {
         </Route>
         <Route path="/settings">
           <Settings />
+        </Route>
+        <Route path="/domains/:name/records">
+          <EditRecords />
         </Route>
         <Route path="/domains/:name">
           <DomainPage />

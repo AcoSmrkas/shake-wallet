@@ -1,0 +1,108 @@
+@use "../../../../src/util/variables";
+
+.edit-records {
+  &__name {
+    @extend %h4-font;
+    font-weight: 600;
+    margin-bottom: .25rem;
+  }
+
+  &__note {
+    @extend %small-font;
+    color: variables.$secondary-text;
+    margin: .25rem 0 .5rem;
+  }
+
+  &__error {
+    @extend %small-font;
+    color: variables.$error-red;
+    margin: .25rem 0 .5rem;
+  }
+
+  &__empty {
+    @extend %small-font;
+    color: variables.$secondary-text;
+    border: 1px dashed variables.$border-gray;
+    border-radius: 2px;
+    padding: 1rem .75rem;
+    text-align: center;
+    margin: .25rem 0;
+  }
+
+  &__record {
+    @extend %col-nowrap;
+    flex: 0 0 auto;
+    border: 1px solid variables.$border-gray;
+    border-radius: 2px;
+    padding: .5rem .75rem .75rem;
+    margin: .25rem 0;
+
+    &__header {
+      @extend %row-nowrap;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: .25rem;
+    }
+
+    &__type {
+      @extend %lite-font;
+      font-weight: 600;
+    }
+
+    &__hint {
+      @extend %small-font;
+      color: variables.$secondary-text;
+      font-weight: 400;
+      margin-left: .5rem;
+    }
+
+    &__remove {
+      color: variables.$secondary-text;
+    }
+
+    &__fields {
+      @extend %col-nowrap;
+
+      > .input-group + .input-group,
+      > .edit-records__row + .input-group {
+        margin-top: .5rem;
+      }
+
+      .input-group__label,
+      .textarea-group__label {
+        padding: 0 0 .25rem;
+      }
+    }
+
+    &__error {
+      @extend %small-font;
+      color: variables.$error-red;
+      margin-top: .5rem;
+    }
+  }
+
+  &__row {
+    @extend %row-nowrap;
+
+    .input-group {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+
+    .input-group + .input-group {
+      margin-left: .5rem;
+    }
+  }
+
+  &__add {
+    @extend %row-nowrap;
+    flex: 0 0 auto;
+    align-items: center;
+    margin: .5rem 0;
+
+    .select-group {
+      flex: 1 1 auto;
+      margin-right: .75rem;
+    }
+  }
+}
