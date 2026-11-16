@@ -137,7 +137,69 @@
             color: #e2583f;
         }
 
+        .changelog {
+            max-width: 560px;
+            margin: 0 auto;
+            padding: 0 2rem 5rem;
+        }
+
+        .changelog__title {
+            font-size: 1.25rem;
+            font-weight: 600;
+            color: #fff;
+            margin-bottom: 1.5rem;
+        }
+
+        .release {
+            border-top: 1px solid #222;
+            padding: 1.25rem 0;
+        }
+
+        .release__head {
+            display: flex;
+            align-items: baseline;
+            gap: 0.75rem;
+            margin-bottom: 0.75rem;
+        }
+
+        .release__version {
+            font-weight: 600;
+            color: #e2583f;
+        }
+
+        .release__date {
+            font-size: 0.8125rem;
+            color: #555;
+        }
+
+        .release__notes {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+        }
+
+        .release__notes li {
+            position: relative;
+            padding-left: 1rem;
+            font-size: 0.9375rem;
+            line-height: 1.6;
+            color: #aaa;
+        }
+
+        .release__notes li::before {
+            content: '';
+            position: absolute;
+            left: 0;
+            top: 0.65em;
+            width: 5px;
+            height: 5px;
+            border-radius: 50%;
+            background: #555;
+        }
+
         @media (max-width: 480px) {
+            .changelog { padding: 0 1rem 4rem; }
             .brand { font-size: 1.75rem; }
             .tagline { font-size: 1rem; }
             .logo { width: 72px; height: 72px; }
@@ -193,8 +255,25 @@
 
             <div class="footer-links">
                 <a href="https://github.com/AcoSmrkas/shake-wallet">GitHub</a>
+                <a href="#changelog">Changelog</a>
             </div>
         </div>
+    </section>
+
+    <section class="changelog" id="changelog">
+        <h2 class="changelog__title">Changelog</h2>
+
+        <article class="release">
+            <div class="release__head">
+                <span class="release__version">0.3.0</span>
+                <time class="release__date" datetime="2026-11-16">November 16, 2026</time>
+            </div>
+            <ul class="release__notes">
+                <li>Edit your names' DNS records from the domain page: nameservers, glue, DS, TXT, and synth records. Updates are confirmed like any other transaction.</li>
+                <li>The wallet won't save if it can't read a name's current records, so a bad connection can't wipe them.</li>
+                <li>The confirm screen now says when an update removes all records from a name.</li>
+            </ul>
+        </article>
     </section>
 </body>
 </html>
