@@ -75,7 +75,7 @@ export default function EditRecords(): ReactElement {
   const lastKeepAlive = useRef(0);
   useEffect(() => {
     const now = Date.now();
-    if (now - lastKeepAlive.current < 30 * 1000) return;
+    if (now - lastKeepAlive.current < 5 * 1000) return;
     lastKeepAlive.current = now;
     postMessage({type: MessageTypes.GET_WALLET_STATE}).catch(() => {});
   }, [drafts]);

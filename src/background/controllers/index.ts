@@ -501,8 +501,12 @@ export const dappControllers: {[type: string]: Controller} = {
   [MessageTypes.SEND_BID]: dappQueuedRequest("Shake Bid", async (app, payload) => {
     // Pages may pass strings. Store numbers, since the edit screen adds the
     // bid to the blind and a string would be concatenated instead.
-    const amount = Number(payload.amount);
-    const lockup = Number(payload.lockup);
+    const toAmount = (v: unknown): number =>
+      typeof v === "number" || (typeof v === "string" && v.trim() !== "")
+        ? Number(v)
+        : NaN;
+    const amount = toAmount(payload.amount);
+    const lockup = toAmount(payload.lockup);
     if (!Number.isFinite(amount) || !Number.isFinite(lockup) || amount < 0 || lockup < amount) {
       throw new Error("Invalid bid or lockup amount.");
     }

@@ -531,7 +531,7 @@ export function canRebuildTx(tx: Transaction|SignMessageRequest): boolean {
     case 'BID':
       // The bid amount is only known when the queue entry recorded it;
       // without it the edit screen would turn the whole lockup into the bid.
-      return covenantOutputs.length === 1 && !!tx.bid;
+      return covenantOutputs.length === 1 && Number(tx.bid) > 0;
     case 'OPEN':
     case 'RENEW':
     case 'TRANSFER':
