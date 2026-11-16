@@ -1,5 +1,5 @@
 import {SignMessageRequest, Transaction} from "@src/ui/ducks/transactions";
-const {Resource} = require("hsd/lib/dns/resource");
+import {resourceFromHex} from "@src/util/records";
 
 const ANYONE_CAN_SPEND_ADDRESS = 'hs1qpqlajp07qr5e0qk83hesw5d9vyxe0768c8uejqhlvyecsyyfyw4s4knvan';
 
@@ -543,14 +543,10 @@ export function canRebuildTx(tx: Transaction|SignMessageRequest): boolean {
   }
 
   if (action === 'REGISTER' || action === 'UPDATE') {
-    // The edit screen re-encodes the records it parsed. Data that does not
-    // survive that round trip (a cancel's empty resource, non-standard
-    // bytes) cannot be rebuilt as-is.
-    const raw = getTXRecords(tx);
+    // The edit screen resends the queued resource bytes unchanged, so they
+    // only need to pass the same check createUpdate applies to them.
     try {
-      const parsed = Resource.fromRaw(Buffer.from(raw, 'hex'));
-      const again = Resource.fromJSON(parsed.toJSON()).encode().toString('hex');
-      if (again !== raw.toLowerCase()) return false;
+      resourceFromHex(getTXRecords(tx));
     } catch (e) {
       return false;
     }

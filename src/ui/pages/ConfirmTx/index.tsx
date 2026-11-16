@@ -36,7 +36,6 @@ import UpdateTx from "@src/ui/pages/UpdateTx";
 import {useHistory} from "react-router";
 import "./confirm-tx.scss";
 
-const {Resource} = require("hsd/lib/dns/resource");
 const Address = require("hsd/lib/primitives/address");
 const Network = require("hsd/lib/protocol/network");
 const networkType = process.env.NETWORK_TYPE || "main";
@@ -703,7 +702,7 @@ function describeCovenantOutput(
       const raw = items[2] || "";
       if (!raw) return `${label}: no record data, records unchanged`;
       try {
-        const records = Resource.fromRaw(Buffer.from(raw, "hex")).toJSON().records;
+        const records = decodeRecords(raw);
         const bind = toBIND(records);
         return bind.length
           ? `${label} records:\n${bind.map(r => `  ${r}`).join("\n")}`
