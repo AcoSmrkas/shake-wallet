@@ -321,7 +321,7 @@ function UpdateBid(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending || !bidAmount || bidAmount < 0}
+          disabled={sending || !name || !bidAmount || bidAmount < 0}
           onClick={addTX}
           loading={sending}
         >
@@ -433,7 +433,7 @@ function UpdateOpen(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending}
+          disabled={sending || !name}
           onClick={addTX}
           loading={sending}
         >
@@ -533,7 +533,7 @@ function UpdateReveal(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending}
+          disabled={sending || !name}
           onClick={addTX}
           loading={sending}
         >
@@ -634,7 +634,7 @@ function UpdateRedeem(props: Props): ReactElement {
           Cancel
         </Button>
         <Button
-          disabled={sending}
+          disabled={sending || !name}
           onClick={addTX}
           loading={sending}
         >
@@ -1000,84 +1000,24 @@ function UpdateNameAction(props: Props & {action: string}): ReactElement {
   );
 }
 
+// ConfirmTx only offers Edit for txs one of the screens above can rebuild.
+// Anything else lands here. Re-funding the old JSON is not offered: it keeps
+// the old change and fee and only adds another input and change output.
 function UpdateRaw(props: Props): ReactElement {
-  const pendingTx = useQueuedTXByHash(props.hash);
-
-  const [fee, setFee] = useState<number>(FEE_TYPE_TO_OPT.standard);
-  const [feeType, _setFeeType] = useState<'slow' | 'standard' | 'fast'>("standard");
-  const [sending, setSending] = useState(false);
-  const [errorMessage, setErrorMessage] = useState('');
-
-  const onChangeFeeOption = useCallback((e) => {
-    _setFeeType(e.target.value);
-    const feeOption = FEE_TYPE_TO_OPT[e.target.value] || 2;
-    setFee(feeOption);
-  },[]);
-
-  const addTX = useCallback(async () => {
-    setSending(true);
-    try {
-      const tx = await postMessage({
-        type: MessageTypes.CREATE_TX,
-        payload: {
-          ...pendingTx,
-          rate: +toDollaryDoos(fee),
-        }
-      });
-      await postMessage({
-        type: MessageTypes.UPDATE_TX_FROM_QUEUE,
-        payload: {
-          oldJSON: pendingTx,
-          txJSON: tx,
-        },
-      });
-      props.onCancel();
-    } catch (e: any) {
-      setErrorMessage(e.message);
-    }
-    setSending(false);
-  }, [fee]);
-
   return (
     <RegularView>
       <RegularViewHeader>
-        Send Raw Transaction
+        Edit Transaction
       </RegularViewHeader>
       <RegularViewContent>
-        <div className="send-tx__select">
-          <div className="send-tx__select__label">Network Fee</div>
-          <div className="send-tx__select__content">
-            <Select
-              options={[
-                {value: 'slow', children: 'Slow'},
-                {value: 'standard', children: 'Standard'},
-                {value: 'fast', children: 'Fast'},
-              ]}
-              onChange={onChangeFeeOption}
-              value={feeType}
-            />
-            <Input
-              type="number"
-              value={fee}
-              onChange={e => setFee(Number(e.target.value))}
-            />
-          </div>
-        </div>
+        <small>This transaction cannot be edited. Reject it and create it again instead.</small>
       </RegularViewContent>
-      {errorMessage && <small className="error-message">{errorMessage}</small>}
       <RegularViewFooter>
         <Button
           btnType={ButtonType.secondary}
           onClick={props.onCancel}
         >
-          Cancel
-        </Button>
-        <Button
-          disabled={sending}
-          onClick={addTX}
-          loading={sending}
-        >
-          Next
+          Back
         </Button>
       </RegularViewFooter>
     </RegularView>

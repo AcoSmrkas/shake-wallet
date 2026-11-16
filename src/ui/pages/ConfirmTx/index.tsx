@@ -13,7 +13,7 @@ import {
   getTXValue,
   TXRecipient,
 } from "@src/util/transaction";
-import {fetchPendingTransactions, SignMessageRequest, Transaction} from "@src/ui/ducks/transactions";
+import {fetchPendingTransactions, SignMessageRequest, Transaction, TxOutput} from "@src/ui/ducks/transactions";
 import Input from "@src/ui/components/Input";
 import {formatNumber, fromDollaryDoos} from "@src/util/number";
 import postMessage from "@src/util/postMessage";
@@ -378,14 +378,18 @@ function ConfirmContent(props: {hash: string}): ReactElement {
           <Input label="TLD" value={name} spellCheck={false} disabled />
           <Input
             label="Bid Amount"
-            value={pendingTx.bid || fromDollaryDoos(Math.abs(value), 6)}
+            value={
+              bidKnown(pendingTx.bid)
+                ? Number(pendingTx.bid)
+                : fromDollaryDoos(Math.abs(value), 6)
+            }
             disabled
           />
           <Input
             label="Blind Amount"
             value={
-              pendingTx.bid
-                ? +fromDollaryDoos(Math.abs(value), 6) - pendingTx.bid
+              bidKnown(pendingTx.bid)
+                ? +fromDollaryDoos(Math.abs(value), 6) - Number(pendingTx.bid)
                 : 0
             }
             disabled
@@ -532,6 +536,12 @@ function ConfirmContent(props: {hash: string}): ReactElement {
   }
 }
 
+// The queue entry records the bid (in HNS) next to the tx. A bid of 0 is a
+// real bid, so test for presence rather than truthiness.
+function bidKnown(bid: any): boolean {
+  return bid !== undefined && bid !== null && bid !== "" && !isNaN(Number(bid));
+}
+
 function uniq(list: string[]): string[] {
   return list.filter((item, i) => list.indexOf(item) === i);
 }
@@ -599,7 +609,9 @@ function RecipientList(props: {
 
 // What the per-action fields above do not cover: every output paying
 // another wallet that is not the action's expected destination, and, when a
-// TX mixes covenant types, each name with what is being done to it.
+// TX mixes covenant types or has one this screen has no fields for, each
+// covenant output with its name and what it does (transfer destination,
+// records), since the fields above only describe the first covenant type.
 function TxExtras(props: {hash: string}): ReactElement {
   const pendingTx = useQueuedTXByHash(props.hash);
   const action = pendingTx && getTXAction(pendingTx);
@@ -615,17 +627,23 @@ function TxExtras(props: {hash: string}): ReactElement {
       !(action === "FINALIZE" && r.action === "FINALIZE")
     );
 
-  const mixed = uniq(covenants.map(c => c.action)).length > 1;
+  const showActions = covenants.length > 0 && (
+    uniq(covenants.map(c => c.action)).length > 1 || !actionToTitle[action]
+  );
+
+  const actionLines = showActions
+    ? uniq(pendingTx.outputs
+      .filter(o => o.covenant.action !== "NONE")
+      .map(o => describeCovenantOutput(o, names)))
+    : [];
 
   return (
     <>
-      {mixed && (
+      {!!actionLines.length && (
         <Textarea
           label="Name Actions"
-          value={covenants
-            .map(c => `${c.action} ${nameLabel(names, c.nameHash)}`)
-            .join("\n")}
-          rows={Math.min(covenants.length, 8)}
+          value={actionLines.join("\n")}
+          rows={Math.min(actionLines.length * 2, 10)}
           spellCheck={false}
           disabled
         />
@@ -638,4 +656,45 @@ function TxExtras(props: {hash: string}): ReactElement {
       )}
     </>
   );
+}
+
+function describeCovenantOutput(
+  output: TxOutput,
+  names: {[hash: string]: string | null},
+): string {
+  const {action, items} = output.covenant;
+  const label = `${action} ${nameLabel(names, items[0] || "")}`;
+
+  switch (action) {
+    case "TRANSFER": {
+      let address = "";
+      try {
+        address = Address.fromHash(
+          Buffer.from(items[3] || "", "hex"),
+          parseInt(items[2] || "", 16) || 0
+        ).toString(Network.get(networkType));
+      } catch (e) {
+        address = `(unreadable address, hash ${items[3]})`;
+      }
+      return `${label} to ${address}`;
+    }
+    case "FINALIZE":
+      return `${label} to ${output.address}`;
+    case "REGISTER":
+    case "UPDATE": {
+      const raw = items[2] || "";
+      if (!raw) return `${label}: no record data, records unchanged`;
+      try {
+        const records = Resource.fromRaw(Buffer.from(raw, "hex")).toJSON().records;
+        const bind = toBIND(records);
+        return bind.length
+          ? `${label} records: ${bind.join("; ")}`
+          : `${label}: removes all records`;
+      } catch (e) {
+        return `${label} raw data: ${raw.slice(0, 64)}${raw.length > 64 ? "..." : ""}`;
+      }
+    }
+    default:
+      return label;
+  }
 }

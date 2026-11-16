@@ -1002,6 +1002,17 @@ class WalletService extends GenericService {
   addNameState = async (name: string) => {
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
+
+    // Remember name -> hash from the name we were given, so the confirm
+    // screen does not depend on the node answering getnamebyhash.
+    if (typeof name === "string" && rules.verifyName(name)) {
+      await this.exec(
+        "node",
+        "addNameHash",
+        name,
+        rules.hashName(name).toString("hex")
+      );
+    }
     const nameInfo = await this.exec("node", "getNameInfo", name);
 
     if (!nameInfo || !nameInfo.result) throw new Error("cannot get name info");
@@ -1918,9 +1929,12 @@ class WalletService extends GenericService {
 
   removeTxFromQueue = async (txJSON: any) => {
     let txQueue = (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
+    // Remove by exact hash when that entry is queued. Only when it is not
+    // (the original of an edited tx) fall back to the entry that replaced it.
+    const exact = txQueue.some((tx: any) => tx.hash === txJSON.hash);
     const id = txJSON.queueId || txJSON.hash;
-    txQueue = txQueue.filter(
-      (tx: any) => tx.hash !== txJSON.hash && (tx.queueId || tx.hash) !== id
+    txQueue = txQueue.filter((tx: any) =>
+      exact ? tx.hash !== txJSON.hash : (tx.queueId || tx.hash) !== id
     );
     await put(this.store, `tx_queue_${this.selectedID}`, txQueue);
     await this.updateTxQueue();
