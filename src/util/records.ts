@@ -209,10 +209,14 @@ const nameKey = (labels: Buffer[]): string =>
 // Encodes a record set. Names are compressed the way bns does it (each suffix
 // points back to its first occurrence), but suffixes are matched on their
 // bytes, so only identical names share a pointer.
+//
+// Pointers chain (a name can point at one that itself ends in a pointer), and
+// readers give up after 10. Each stored suffix keeps the number of pointers a
+// reader follows from it, and a suffix already at the limit isn't pointed to.
 export const encodeWire = (records: WireRecord[]): Buffer => {
   const chunks: Buffer[] = [Buffer.from([0])];
   let off = 1;
-  const map = new Map<string, number>();
+  const map = new Map<string, {off: number; depth: number}>();
   const push = (b: Buffer) => {
     chunks.push(b);
     off += b.length;
@@ -221,20 +225,31 @@ export const encodeWire = (records: WireRecord[]): Buffer => {
   for (const rr of records) {
     push(Buffer.from([rr.type]));
     if (rr.name) {
-      let pointed = false;
-      for (let i = 0; i < rr.name.length; i++) {
-        const key = nameKey(rr.name.slice(i));
-        const ptr = map.get(key);
-        if (ptr !== undefined) {
-          push(Buffer.from([0xc0 | (ptr >> 8), ptr & 0xff]));
-          pointed = true;
+      const keys = rr.name.map((_, i) => nameKey(rr.name!.slice(i)));
+      let at = rr.name.length;
+      let target: {off: number; depth: number} | undefined;
+      for (let i = 0; i < keys.length; i++) {
+        const entry = map.get(keys[i]);
+        if (entry && entry.depth < MAX_POINTERS) {
+          at = i;
+          target = entry;
           break;
         }
-        if (off < MAX_POINTER_OFFSET) map.set(key, off);
+      }
+      // Pointers a reader follows from any label written below.
+      const depth = target ? target.depth + 1 : 0;
+      for (let i = 0; i < at; i++) {
+        const entry = map.get(keys[i]);
+        if (off < MAX_POINTER_OFFSET && (!entry || entry.depth > depth))
+          map.set(keys[i], {off, depth});
         push(Buffer.from([rr.name[i].length]));
         push(rr.name[i]);
       }
-      if (!pointed) push(Buffer.from([0]));
+      if (target) {
+        push(Buffer.from([0xc0 | (target.off >> 8), target.off & 0xff]));
+      } else {
+        push(Buffer.from([0]));
+      }
     }
     push(rr.data);
   }
@@ -323,18 +338,8 @@ export const resourceFromHex = (hex: unknown): Buffer => {
   return raw;
 };
 
-// Builds the bytes of one typed record with hsd's own writer, uncompressed.
-// TXT is built from the strings directly: hsd's JSON check counts escaped
-// characters, while the real limit is 255 bytes per string, which the writer
-// enforces.
-const buildWire = (record: UpdateRecordType): WireRecord => {
-  let rr: any;
-  if (record.type === "TXT") {
-    rr = new TXT();
-    rr.txt = [...record.txt];
-  } else {
-    rr = Resource.fromJSON({records: [record]}).records[0];
-  }
+// The bytes hsd's writer produces for one parsed record, uncompressed.
+const structToWire = (rr: any): WireRecord => {
   const res = new Resource();
   res.records = [rr];
   const bw = bio.write(res.getSize(null));
@@ -342,6 +347,34 @@ const buildWire = (record: UpdateRecordType): WireRecord => {
   const wires = decodeWire(Buffer.from(bw.render()));
   if (wires.length !== 1) throw new Error("Invalid record.");
   return wires[0];
+};
+
+// Builds the bytes of one typed record with hsd's own writer, uncompressed.
+// TXT is built from the strings directly: hsd's JSON check counts escaped
+// characters, while the real limit is 255 bytes per string, which the writer
+// enforces.
+const buildWire = (record: UpdateRecordType): WireRecord => {
+  if (record.type === "TXT") {
+    const rr = new TXT();
+    rr.txt = [...record.txt];
+    return structToWire(rr);
+  }
+  return structToWire(Resource.fromJSON({records: [record]}).records[0]);
+};
+
+// Encodes records sent as hsd JSON (by dApps). hsd parses and checks them as
+// before, but the set is encoded here: hsd's own encoder can merge distinct
+// names and can write bytes it then can't read back (NS ".\256." encodes to
+// data that fails to decode).
+export const encodeRecordsJSON = (json: unknown): Buffer => {
+  const res = Resource.fromJSON(json);
+  let wires: WireRecord[];
+  try {
+    wires = res.records.map(structToWire);
+  } catch (e) {
+    throw new Error("A record can't be encoded so that it reads back.");
+  }
+  return encodeRecordSet(wires);
 };
 
 // A typed record as bytes, refused unless hsd reads those bytes back as a
@@ -520,14 +553,30 @@ const checkTXTEscapes = (s: string): boolean => {
 
 // Stored size of a TXT string, each escape counted as the one byte it stands
 // for.
-const txtByteLength = (s: string): number => bnsEncoding.sizeRawString(s);
+const txtByteLength = (s: string): number => {
+  try {
+    return bnsEncoding.sizeRawString(s);
+  } catch (e) {
+    // bns throws instead of returning a size past 255 bytes.
+    return Infinity;
+  }
+};
 
 export type DraftResult =
   | {record: UpdateRecordType; wire: WireRecord; warning?: string}
   | {error: string};
 
+// Runs during render, so it reports problems as {error} and never throws.
 export const draftToRecord = (draft: RecordDraft): DraftResult => {
   if (draft.original) return draft.original;
+  try {
+    return typedToRecord(draft);
+  } catch (e: any) {
+    return {error: e.message || "Invalid record."};
+  }
+};
+
+const typedToRecord = (draft: RecordDraft): DraftResult => {
 
   let record: UpdateRecordType;
   let warning: string | null = null;

@@ -36,7 +36,7 @@ import {toDollaryDoos} from "@src/util/number";
 import BlindBid from "@src/background/services/wallet/blind-bid";
 import BidReveal from "@src/background/services/wallet/bid-reveal";
 import {UpdateRecordType} from "@src/contentscripts/shake";
-import {resourceFromHex} from "@src/util/records";
+import {encodeRecordsJSON, resourceFromHex} from "@src/util/records";
 import {getBidBlind, getTXAction} from "@src/util/transaction";
 import {setInfo} from "@src/ui/ducks/node";
 import nodeService from "../node";
@@ -79,7 +79,7 @@ type ResourceOpts = {
 const resourceBytes = (opts: ResourceOpts): Buffer => {
   if (opts.raw !== undefined) return resourceFromHex(opts.raw);
 
-  const raw = Resource.fromJSON(opts.data).encode();
+  const raw = encodeRecordsJSON(opts.data);
 
   if (raw.length > rules.MAX_RESOURCE_SIZE)
     throw new Error("Resource exceeds maximum size.");
