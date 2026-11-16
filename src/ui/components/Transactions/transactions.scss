@@ -75,7 +75,12 @@
         @extend %row-nowrap;
         @extend %clickable;
         color: variables.$secondary-text;
-        margin: 0 .5rem 0 .25rem;
+        // Tight on purpose. At the 357px popup width a three-name batch plus
+        // its label needs ~101px and only gets ~100px, and text-overflow then
+        // spends three characters expressing a one-pixel overflow — short
+        // names like "pulse, erg, mew" come out as "pul…, e…, m…". The 8px
+        // reclaimed here is the difference between that and reading cleanly.
+        margin: 0 .25rem;
         font-weight: 400;
         flex: 1 1 auto;
         width: 0;
@@ -86,7 +91,26 @@
           border-bottom: 1px dashed variables.$border-gray;
           width: fit-content;
           flex: 0 1 auto;
+          // A flex item's min-width defaults to auto, which with the nowrap
+          // from %ellipsis resolves to the full width of the text — so the
+          // item refuses to shrink and the parent's overflow:hidden clips it
+          // dead instead of the ellipsis ever rendering. Harmless with one
+          // short name, visible the moment a row carries three.
+          min-width: 0;
         }
+      }
+
+      &__separator {
+        flex: 0 0 auto;
+        margin-right: .125rem;
+      }
+
+      &__more {
+        flex: 0 0 auto;
+        margin-left: .25rem;
+        color: variables.$secondary-text;
+        font-weight: 400;
+        white-space: nowrap;
       }
     }
 

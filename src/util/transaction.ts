@@ -320,6 +320,48 @@ export function getTXTransferRecipient(
   return null;
 }
 
+// Every name a TX touches, not just the first. A batch covenant — three
+// names finalized in one transaction, say — otherwise shows in Activity as a
+// single row named after whichever output happened to come first, and the
+// rest look like they never happened. Same output filtering as
+// getTXNameHash, which stays as-is for the callers that genuinely want one
+// name (the bid repair modal, the confirm and update screens).
+export function getTXNameHashes(tx: Transaction|SignMessageRequest): string[] {
+  if (tx.method) return [];
+
+  const hashes: string[] = [];
+  const seen: {[hash: string]: true} = {};
+  let covAction = null;
+
+  for (let i = 0; i < tx.outputs.length; i++) {
+    const output = tx.outputs[i];
+
+    if (output.path && output.path.change)
+      continue;
+
+    const covenant = output.covenant;
+
+    if (covenant.action === 'NONE') {
+      continue;
+    }
+
+    if (covAction && covenant.action !== covAction)
+      continue;
+
+    covAction = covenant.action;
+
+    const nameHash = covenant.items[0];
+
+    if (!nameHash || seen[nameHash])
+      continue;
+
+    seen[nameHash] = true;
+    hashes.push(nameHash);
+  }
+
+  return hashes;
+}
+
 export function getTXNameHash(tx: Transaction|SignMessageRequest): string {
   if (tx.method) return '';
 
