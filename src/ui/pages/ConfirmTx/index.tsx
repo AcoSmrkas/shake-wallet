@@ -625,14 +625,14 @@ function TxExtras(props: {hash: string}): ReactElement {
     uniq(covenants.map(c => c.action)).length > 1 || !actionToTitle[action]
   );
 
-  // A SEND lists all its recipients itself. Covenant outputs already listed
-  // under Name Actions (with their address when it is not ours) and a
-  // finalize to the new owner are not repeated.
+  // A SEND lists all its recipients itself. A finalize to a new owner is
+  // already shown with its address (New Owner Address, or its Name Actions
+  // line). Every other output leaving the wallet stays in this list even if
+  // Name Actions mentions it, since that box can be long and scroll.
   const others = action === "SEND"
     ? []
     : getTXRecipients(pendingTx).filter(r =>
-      !(action === "FINALIZE" && r.action === "FINALIZE") &&
-      !(showActions && r.action !== "NONE")
+      !(r.action === "FINALIZE" && (action === "FINALIZE" || showActions))
     );
 
   // One line per covenant output, not deduplicated: two bids on the same
