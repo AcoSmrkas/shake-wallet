@@ -100,6 +100,12 @@ class WalletService extends GenericService {
 
   private passphrase: string | undefined;
   private unlockInFlight = false;
+  // In-memory copy of the backoff, used as a floor in case session storage
+  // is unavailable.
+  private backoffFloor: {failures: number; blockedUntil: number} = {
+    failures: 0,
+    blockedUntil: 0,
+  };
 
   constructor() {
     super();
@@ -143,7 +149,11 @@ class WalletService extends GenericService {
     this.unlockInFlight = true;
 
     try {
-      const state = await readBackoff();
+      const stored = await readBackoff();
+      const state = {
+        failures: Math.max(stored.failures, this.backoffFloor.failures),
+        blockedUntil: Math.max(stored.blockedUntil, this.backoffFloor.blockedUntil),
+      };
       const now = Date.now();
 
       if (now < state.blockedUntil) {
@@ -161,11 +171,13 @@ class WalletService extends GenericService {
           failures >= 3
             ? Date.now() + Math.min(2 ** (failures - 3) * 5, 300) * 1000
             : 0;
+        this.backoffFloor = {failures, blockedUntil};
         await writeBackoff({failures, blockedUntil});
         throw e;
       }
 
       if (state.failures || state.blockedUntil) {
+        this.backoffFloor = {failures: 0, blockedUntil: 0};
         await writeBackoff({failures: 0, blockedUntil: 0});
       }
 
@@ -176,9 +188,16 @@ class WalletService extends GenericService {
   };
 
   unlockWallet = async (password: string) => {
+    await this._unlockWith(password, true);
+  };
+
+  // createWallet passes useBackoff false: the password was just chosen, not
+  // guessed, and a lockout must not fail a wallet that was already created.
+  _unlockWith = async (password: string, useBackoff: boolean) => {
     const wallet = await this.wdb.get(this.selectedID);
     if (!wallet) throw new Error("No wallet selected.");
-    await this._withPasswordBackoff(() => wallet.unlock(password, ONE_MINUTE));
+    const check = () => wallet.unlock(password, ONE_MINUTE);
+    await (useBackoff ? this._withPasswordBackoff(check) : check());
     this.passphrase = password;
     this.locked = false;
     await wallet.lock();
@@ -270,6 +289,7 @@ class WalletService extends GenericService {
       this.transactions = null;
       this.domains = null;
       this.locked = true;
+      this.passphrase = undefined;
       await this.pushState();
       await pushMessage(setTransactions([]));
       await pushMessage(setDomainNames([]));
@@ -456,6 +476,7 @@ class WalletService extends GenericService {
     } else {
       this.selectedID = "";
       this.locked = true;
+      this.passphrase = undefined;
       this.emit("locked");
     }
 
@@ -672,7 +693,11 @@ class WalletService extends GenericService {
 
       const mk = new MasterKey(parsedData);
       await this._withPasswordBackoff(() => mk.unlock(passphrase, 100));
-      return mk.mnemonic.getPhrase();
+      try {
+        return mk.mnemonic.getPhrase();
+      } finally {
+        await mk.lock();
+      }
     }
   };
 
@@ -1124,7 +1149,7 @@ class WalletService extends GenericService {
 
     await this.selectWallet(options.id);
 
-    await this.unlockWallet(options.passphrase);
+    await this._unlockWith(options.passphrase, false);
 
     // Trigger blockchain scan to discover transactions
     this.checkForRescan().catch((e) =>
@@ -1957,13 +1982,13 @@ class WalletService extends GenericService {
     await this.updateTxQueue();
   };
 
-  addTxToQueue = async (txJSON: any) => {
-    const txQueue =
-      (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
+  addTxToQueue = async (txJSON: any, walletId?: string | null) => {
+    const id = walletId || this.selectedID;
+    const txQueue = (await get(this.store, `tx_queue_${id}`)) || [];
     if (!txQueue.filter((tx: any) => tx.hash === txJSON.hash)[0]) {
       txQueue.push(txJSON);
     }
-    await put(this.store, `tx_queue_${this.selectedID}`, txQueue);
+    await put(this.store, `tx_queue_${id}`, txQueue);
     await this.updateTxQueue();
   };
 
@@ -2067,8 +2092,6 @@ class WalletService extends GenericService {
         throw new Error("Wallet is locked.");
       }
 
-      this.emit("txSubmitting", meta);
-
       try {
         if (txJSON.method === SIGN_MESSAGE_WITH_NAME_METHOD) {
           returnValue = await this.signMessageWithName(
@@ -2093,16 +2116,22 @@ class WalletService extends GenericService {
           const mtx = MTX.fromJSON(txJSON);
 
           try {
-            const tx = await wallet.sendMTX(mtx, passphrase);
+            let tx;
+            try {
+              tx = await wallet.sendMTX(mtx, passphrase);
+            } finally {
+              // sendMTX leaves the master key decrypted on hsd's 60 second
+              // timer, during which hsd accepts any passphrase for it. Lock
+              // before broadcasting; a lock failure is not a send failure.
+              await wallet.lock().catch((e: any) =>
+                console.error("Failed to lock wallet after signing:", e)
+              );
+            }
             await this.exec("node", "sendRawTransaction", tx.toHex());
             returnValue = tx.getJSON(this.network);
           } catch (e) {
             console.error('[Submit TX] Error:', e);
             throw e;
-          } finally {
-            // sendMTX leaves the master key decrypted on hsd's 60 second
-            // timer, during which hsd accepts any passphrase for it.
-            await wallet.lock();
           }
         }
       } catch (e: any) {
@@ -3066,8 +3095,6 @@ class WalletService extends GenericService {
       // await pushMessage(ledgerConnectErr("Device not connected."));
       throw new Error("Device not connected.");
     }
-
-    this.emit("txSubmitting", meta);
 
     try {
       await device.open();

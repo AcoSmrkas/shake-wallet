@@ -26,7 +26,12 @@ type DappRequest = {
   walletId: string | null;
   windowId: number | null;
   queued: boolean;
-  submitting: boolean;
+  // Popup submits in flight (Confirm can be pressed in the window and in the
+  // toolbar popup). While any runs, a close or timeout does not settle.
+  submits: number;
+  // Last submit error reported by the wallet, for the dApp if nobody is left
+  // to see it in the window.
+  lastError: string;
   windowClosed: boolean;
   timedOut: boolean;
   settled: boolean;
@@ -76,7 +81,8 @@ function beginRequest(
     walletId,
     windowId: null,
     queued: false,
-    submitting: false,
+    submits: 0,
+    lastError: "",
     windowClosed: false,
     timedOut: false,
     settled: false,
@@ -88,15 +94,20 @@ function beginRequest(
   const timer = setTimeout(() => {
     req.timedOut = true;
 
-    if (!req.submitting) {
+    if (!req.submits) {
       settle(app, req, new Error("request timed out."));
       return;
     }
 
     // A signature or broadcast is under way and normally reports back. Do
-    // not let a hung one hold the slot.
+    // not let a hung one hold the slot, but do not claim nothing was sent.
     const backstop = setTimeout(
-      () => settle(app, req, new Error("request timed out.")),
+      () =>
+        settle(
+          app,
+          req,
+          new Error("request timed out; the transaction may still have been sent.")
+        ),
       SUBMIT_BACKSTOP_MS
     );
     req.cleanups.push(() => clearTimeout(backstop));
@@ -120,11 +131,13 @@ function settle(app: AppService, req: DappRequest, err: Error | null, value?: an
 
   if (activeRequest === req) activeRequest = null;
 
-  if (err && req.kind === "connect") {
+  if (err && (req.kind === "connect" || req.kind === "unlock")) {
     connectRejectedAt.set(req.origin, Date.now());
   }
 
-  if (err && req.queued) {
+  // On success the wallet already removed the entry; doing it again covers a
+  // cleanup that failed after the broadcast.
+  if (req.queued) {
     app
       .exec("wallet", "removeQueuedRequest", req.id, req.walletId)
       .catch(console.error);
@@ -156,6 +169,8 @@ export function cancelActiveRequest(
   const req = activeRequest;
   if (!req || req.settled) return;
   if (filter && !filter(req)) return;
+  // A confirmed submit is already under way; its result decides.
+  if (req.submits) return;
   settle(app, req, new Error(reason));
 }
 
@@ -170,7 +185,7 @@ async function showPopup(app: AppService, req: DappRequest) {
   const onRemoved = (windowId: number) => {
     if (windowId !== req.windowId) return;
     req.windowClosed = true;
-    if (!req.submitting) settle(app, req, new Error("user rejected."));
+    if (!req.submits) settle(app, req, new Error("user rejected."));
   };
 
   chrome.windows.onRemoved.addListener(onRemoved);
@@ -196,15 +211,19 @@ async function showPopup(app: AppService, req: DappRequest) {
 async function whileSubmitting<T>(app: AppService, run: () => Promise<T>): Promise<T> {
   const req = activeRequest;
   const mark = !!req && req.kind === "tx" && !req.settled;
-  if (mark) req!.submitting = true;
+  if (mark) req!.submits++;
 
   try {
     return await run();
   } finally {
-    if (mark && !req!.settled) {
-      req!.submitting = false;
-      if (req!.windowClosed || req!.timedOut) {
-        settle(app, req!, new Error(req!.timedOut ? "request timed out." : "user rejected."));
+    if (mark) {
+      req!.submits--;
+      // Success for this request settles through txAccepted. Anything else
+      // with nobody left in the window ends the request here.
+      if (!req!.settled && !req!.submits && (req!.windowClosed || req!.timedOut)) {
+        const reason =
+          req!.lastError || (req!.timedOut ? "request timed out." : "user rejected.");
+        settle(app, req!, new Error(reason));
       }
     }
   }
@@ -271,17 +290,15 @@ function dappQueuedRequest(
         const entry = await build(app, message.payload || {});
         if (req.settled) return;
 
-        listen(app, req, "wallet.txSubmitting", (meta: any) => {
-          if (meta?.requestId === req.id) req.submitting = true;
-        });
+        // The tx was built from the selected wallet's coins; if the user
+        // switched wallet meanwhile it belongs to neither.
+        const state = await app.exec("wallet", "getState");
+        if (state.selectedID !== req.walletId) throw new Error("wallet changed.");
+
+        // With the window still open the user sees a submit error and can
+        // retry or reject; whileSubmitting reports it if nobody is left.
         listen(app, req, "wallet.txSubmitFailed", (meta: any) => {
-          if (meta?.requestId !== req.id) return;
-          req.submitting = false;
-          // With the window still open the user sees the error and can retry
-          // or reject. Otherwise nobody is left to answer.
-          if (req.windowClosed || req.timedOut) {
-            settle(app, req, new Error(meta.message || "transaction failed."));
-          }
+          if (meta?.requestId === req.id) req.lastError = meta.message || "transaction failed.";
         });
         listen(app, req, "wallet.txAccepted", (value: any, meta: any) => {
           if (meta?.requestId === req.id) settle(app, req, null, value);
@@ -290,17 +307,23 @@ function dappQueuedRequest(
           if (meta?.requestId === req.id) settle(app, req, new Error("user rejected."));
         });
 
-        await app.exec("wallet", "addTxToQueue", {
-          ...entry,
-          origin,
-          requestId: req.id,
-        });
+        await app.exec(
+          "wallet",
+          "addTxToQueue",
+          {...entry, origin, requestId: req.id},
+          req.walletId
+        );
         req.queued = true;
 
         if (req.settled) {
           // Cancelled (wallet switch, say) while the entry was being written.
           await app.exec("wallet", "removeQueuedRequest", req.id, req.walletId);
           return;
+        }
+
+        // The site may have been disconnected while the request was built.
+        if (!(await app.exec("setting", "isOriginConnected", origin))) {
+          throw new Error("not connected. call shake.connect() first.");
         }
 
         await showPopup(app, req);
@@ -322,16 +345,16 @@ export const dappControllers: {[type: string]: Controller} = {
 
     if (approved && !locked) return true;
 
-    if (!approved) {
-      // Only the page itself may ask to connect, not an ad or embed inside it.
-      if (sender.frameId !== 0) {
-        throw new Error("connect() must be called from the top-level page.");
-      }
+    // Only the page itself may ask to connect, not an ad or embed inside it.
+    if (!approved && sender.frameId !== 0) {
+      throw new Error("connect() must be called from the top-level page.");
+    }
 
-      const rejectedAt = connectRejectedAt.get(origin) || 0;
-      if (Date.now() - rejectedAt < CONNECT_COOLDOWN_MS) {
-        throw new Error("user rejected.");
-      }
+    // A site whose last connect or unlock prompt was turned down may not
+    // reopen the window straight away.
+    const rejectedAt = connectRejectedAt.get(origin) || 0;
+    if (Date.now() - rejectedAt < CONNECT_COOLDOWN_MS) {
+      throw new Error("user rejected.");
     }
 
     const kind = approved ? "unlock" : "connect";
@@ -557,8 +580,10 @@ const controllers: {[type: string]: Controller} = {
 
   [MessageTypes.REVOKE_ORIGIN]: async (app, message) => {
     const origin = asString(message.payload);
+    // Remove first, so a request racing this one fails its connection check.
+    const res = await app.exec("setting", "removeConnectedOrigin", origin);
     cancelActiveRequest(app, "user rejected.", (req) => req.origin === origin);
-    return app.exec("setting", "removeConnectedOrigin", origin);
+    return res;
   },
 
   [MessageTypes.GET_AUTO_LOCK_MINUTES]: async (app) => {
@@ -566,6 +591,8 @@ const controllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.SET_AUTO_LOCK_MINUTES]: async (app, message) => {
+    const {locked} = await app.exec("wallet", "getState");
+    if (locked) throw new Error("Unlock the wallet to change this setting.");
     return app.exec("setting", "setAutoLockMinutes", message.payload);
   },
 
