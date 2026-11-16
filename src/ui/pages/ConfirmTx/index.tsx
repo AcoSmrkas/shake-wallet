@@ -11,6 +11,7 @@ import {
   getTXSpendableDelta,
   getTXTransferRecipients,
   getTXValue,
+  isOwnedOutput,
   TXRecipient,
 } from "@src/util/transaction";
 import {fetchPendingTransactions, SignMessageRequest, Transaction, TxOutput} from "@src/ui/ducks/transactions";
@@ -620,21 +621,26 @@ function TxExtras(props: {hash: string}): ReactElement {
 
   if (!pendingTx || pendingTx.method) return <></>;
 
-  // A SEND lists all its recipients itself.
-  const others = action === "SEND"
-    ? []
-    : getTXRecipients(pendingTx).filter(r =>
-      !(action === "FINALIZE" && r.action === "FINALIZE")
-    );
-
   const showActions = covenants.length > 0 && (
     uniq(covenants.map(c => c.action)).length > 1 || !actionToTitle[action]
   );
 
+  // A SEND lists all its recipients itself. Covenant outputs already listed
+  // under Name Actions (with their address when it is not ours) and a
+  // finalize to the new owner are not repeated.
+  const others = action === "SEND"
+    ? []
+    : getTXRecipients(pendingTx).filter(r =>
+      !(action === "FINALIZE" && r.action === "FINALIZE") &&
+      !(showActions && r.action !== "NONE")
+    );
+
+  // One line per covenant output, not deduplicated: two bids on the same
+  // name are two lockups.
   const actionLines = showActions
-    ? uniq(pendingTx.outputs
+    ? pendingTx.outputs
       .filter(o => o.covenant.action !== "NONE")
-      .map(o => describeCovenantOutput(o, names)))
+      .map(o => describeCovenantOutput(o, names))
     : [];
 
   return (
@@ -643,7 +649,7 @@ function TxExtras(props: {hash: string}): ReactElement {
         <Textarea
           label="Name Actions"
           value={actionLines.join("\n")}
-          rows={Math.min(actionLines.length * 2, 10)}
+          rows={Math.min(actionLines.join("\n").split("\n").length + actionLines.length, 12)}
           spellCheck={false}
           disabled
         />
@@ -663,7 +669,9 @@ function describeCovenantOutput(
   names: {[hash: string]: string | null},
 ): string {
   const {action, items} = output.covenant;
-  const label = `${action} ${nameLabel(names, items[0] || "")}`;
+  const amount = output.value ? ` ${fromDollaryDoos(output.value, 6)} HNS` : "";
+  const away = isOwnedOutput(output) ? "" : ` (pays ${output.address})`;
+  const label = `${action} ${nameLabel(names, items[0] || "")}${amount}${action === "FINALIZE" ? "" : away}`;
 
   switch (action) {
     case "TRANSFER": {
@@ -688,7 +696,7 @@ function describeCovenantOutput(
         const records = Resource.fromRaw(Buffer.from(raw, "hex")).toJSON().records;
         const bind = toBIND(records);
         return bind.length
-          ? `${label} records: ${bind.join("; ")}`
+          ? `${label} records:\n${bind.map(r => `  ${r}`).join("\n")}`
           : `${label}: removes all records`;
       } catch (e) {
         return `${label} raw data: ${raw.slice(0, 64)}${raw.length > 64 ? "..." : ""}`;
