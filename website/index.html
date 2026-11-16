@@ -272,6 +272,13 @@
                 <li>Edit your names' DNS records from the domain page: nameservers, glue, DS, TXT, and synth records. Updates are confirmed like any other transaction.</li>
                 <li>The wallet won't save if it can't read a name's current records, so a bad connection can't wipe them.</li>
                 <li>The confirm screen now says when an update removes all records from a name.</li>
+                <li>Websites can only reach the wallet through the dApp API. Each site has to be approved once before it can see your balance, addresses or names, and you can disconnect sites in Settings.</li>
+                <li>Every send, name action and signature a site asks for opens a confirmation that shows which site is asking, and the wallet signs only the transaction you confirmed.</li>
+                <li>The wallet locks itself after 15 minutes of inactivity. You can change this in Settings.</li>
+                <li>Repeated wrong passwords now slow down further attempts.</li>
+                <li>The confirm screen lists every address a transaction pays and every name it touches, and no longer shows your change address as the recipient.</li>
+                <li>Names returned by the node are checked against their hash before they are shown.</li>
+                <li>Saving records keeps the ones you didn't touch exactly as they were, and is refused if they changed since you opened the page.</li>
             </ul>
         </article>
     </section>
