@@ -49,13 +49,6 @@
       font-weight: 600;
     }
 
-    &__hint {
-      @extend %small-font;
-      color: variables.$secondary-text;
-      font-weight: 400;
-      margin-left: .5rem;
-    }
-
     &__remove {
       color: variables.$secondary-text;
     }

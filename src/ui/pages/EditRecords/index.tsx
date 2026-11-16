@@ -38,16 +38,6 @@ import {
 } from "@src/util/records";
 import "./edit-records.scss";
 
-const TYPE_HINTS: {[k in RecordTypeName]: string} = {
-  NS: "Nameserver for this name",
-  GLUE4: "Nameserver with its IPv4 address",
-  GLUE6: "Nameserver with its IPv6 address",
-  DS: "DNSSEC delegation signer",
-  TXT: "Text strings",
-  SYNTH4: "Nameserver at an IPv4 address",
-  SYNTH6: "Nameserver at an IPv6 address",
-};
-
 type LoadState = "loading" | "loaded" | "error";
 
 // Same set the domain page shows the Edit link for, and createUpdate accepts.
@@ -397,9 +387,6 @@ export default function EditRecords(): ReactElement {
         )}
         {loadState === "loaded" && (
           <>
-            <div className="edit-records__note">
-              Saving replaces every record on this name with the list below.
-            </div>
             {!drafts.length && (
               <div className="edit-records__empty">
                 {originalCount
@@ -428,9 +415,6 @@ export default function EditRecords(): ReactElement {
                   <div className="edit-records__record__header">
                     <div className="edit-records__record__type">
                       {draft.type}
-                      <span className="edit-records__record__hint">
-                        {TYPE_HINTS[draft.type]}
-                      </span>
                     </div>
                     <Icon
                       className="edit-records__record__remove"
