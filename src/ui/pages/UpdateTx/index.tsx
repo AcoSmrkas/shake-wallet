@@ -631,13 +631,14 @@ function UpdateRedeem(props: Props): ReactElement {
 function UpdateRegister(props: Props): ReactElement {
   const pendingTx = useQueuedTXByHash(props.hash);
   const nameHash = getTXNameHash(pendingTx);
+  // The queued transaction's resource bytes, resent as they are. Rebuilding
+  // them from hsd's JSON can fail or change records hsd's JSON can't express.
   const raw = getTXRecords(pendingTx);
-  let records: any[] = [];
-  try { records = Resource.fromRaw(Buffer.from(raw, 'hex')).toJSON().records; } catch (e) {}
   const [name, setName] = useState('');
   const [fee, setFee] = useState<number>(FEE_TYPE_TO_OPT.standard);
   const [feeType, _setFeeType] = useState<'slow' | 'standard' | 'fast'>("standard");
   const [sending, setSending] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
 
   useEffect(() => {
     (async () => {
@@ -658,17 +659,17 @@ function UpdateRegister(props: Props): ReactElement {
 
   const addTX = useCallback(async () => {
     setSending(true);
+    setErrorMessage('');
     try {
       const tx = await postMessage({
         type: MessageTypes.CREATE_UPDATE,
         payload: {
           name: toASCII(name),
-          data: {
-            records,
-          },
+          raw,
           rate: +toDollaryDoos(fee),
         },
       });
+      if (!tx) throw new Error('Could not rebuild the transaction.');
       await postMessage({
         type: MessageTypes.UPDATE_TX_FROM_QUEUE,
         payload: {
@@ -677,11 +678,11 @@ function UpdateRegister(props: Props): ReactElement {
         },
       });
       props.onCancel();
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      setErrorMessage(e.message || 'Could not change the fee.');
     }
     setSending(false);
-  }, [fee, name, raw]);
+  }, [fee, name, raw, pendingTx]);
 
   return (
     <RegularView>
@@ -715,6 +716,7 @@ function UpdateRegister(props: Props): ReactElement {
           </div>
         </div>
       </RegularViewContent>
+      {errorMessage && <small className="error-message">{errorMessage}</small>}
       <RegularViewFooter>
         <Button
           btnType={ButtonType.secondary}
@@ -737,13 +739,14 @@ function UpdateRegister(props: Props): ReactElement {
 function UpdateUpdate(props: Props): ReactElement {
   const pendingTx = useQueuedTXByHash(props.hash);
   const nameHash = getTXNameHash(pendingTx);
+  // The queued transaction's resource bytes, resent as they are. Rebuilding
+  // them from hsd's JSON can fail or change records hsd's JSON can't express.
   const raw = getTXRecords(pendingTx);
-  let records: any[] = [];
-  try { records = Resource.fromRaw(Buffer.from(raw, 'hex')).toJSON().records; } catch (e) {}
   const [name, setName] = useState('');
   const [fee, setFee] = useState<number>(FEE_TYPE_TO_OPT.standard);
   const [feeType, _setFeeType] = useState<'slow' | 'standard' | 'fast'>("standard");
   const [sending, setSending] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
 
   useEffect(() => {
     (async () => {
@@ -764,17 +767,17 @@ function UpdateUpdate(props: Props): ReactElement {
 
   const addTX = useCallback(async () => {
     setSending(true);
+    setErrorMessage('');
     try {
       const tx = await postMessage({
         type: MessageTypes.CREATE_UPDATE,
         payload: {
           name: toASCII(name),
-          data: {
-            records,
-          },
+          raw,
           rate: +toDollaryDoos(fee),
         },
       });
+      if (!tx) throw new Error('Could not rebuild the transaction.');
       await postMessage({
         type: MessageTypes.UPDATE_TX_FROM_QUEUE,
         payload: {
@@ -783,11 +786,11 @@ function UpdateUpdate(props: Props): ReactElement {
         },
       });
       props.onCancel();
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      setErrorMessage(e.message || 'Could not change the fee.');
     }
     setSending(false);
-  }, [fee, name, raw]);
+  }, [fee, name, raw, pendingTx]);
 
   return (
     <RegularView>
@@ -821,6 +824,7 @@ function UpdateUpdate(props: Props): ReactElement {
           </div>
         </div>
       </RegularViewContent>
+      {errorMessage && <small className="error-message">{errorMessage}</small>}
       <RegularViewFooter>
         <Button
           btnType={ButtonType.secondary}

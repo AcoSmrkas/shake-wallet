@@ -11,7 +11,7 @@ import MessageTypes from "@src/util/messageTypes";
 import {ellipsify} from "@src/util/address";
 import {toUnicode} from "@src/util/name";
 import Textarea from "@src/ui/components/Textarea";
-import {toBIND} from "@src/util/records";
+import {decodeRecords, toBIND} from "@src/util/records";
 import ErrorMessage from "@src/ui/components/ErrorMessage";
 import {getExplorerUrl} from "@src/util/explorer";
 import {useExplorer} from "@src/ui/ducks/app";
@@ -457,11 +457,14 @@ function ConfirmContent(props: {hash: string}): ReactElement {
     case "UPDATE":
       let records: any[] = [];
       let bindFormattedRecords: string[] = [];
+      let unreadable = false;
       try {
-        const res = Resource.fromRaw(Buffer.from(raw, "hex")).toJSON();
-        records = res.records;
+        // Strict: hsd's own decoder stops quietly at a record type it doesn't
+        // know, which would show fewer records than the transaction sets.
+        records = decodeRecords(raw);
         bindFormattedRecords = toBIND(records);
       } catch (e) {
+        unreadable = true;
         // Custom/raw resource data — not a standard HSD resource
         bindFormattedRecords = [`(raw hex: ${raw.slice(0, 64)}${raw.length > 64 ? '...' : ''})`];
       }
@@ -481,7 +484,7 @@ function ConfirmContent(props: {hash: string}): ReactElement {
               disabled
             />
           )}
-          {action === "UPDATE" && !bindFormattedRecords.length && (
+          {action === "UPDATE" && !unreadable && !records.length && (
             <Input
               label="Records"
               value="None. This removes all records from the name."

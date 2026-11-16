@@ -36,6 +36,7 @@ import {toDollaryDoos} from "@src/util/number";
 import BlindBid from "@src/background/services/wallet/blind-bid";
 import BidReveal from "@src/background/services/wallet/bid-reveal";
 import {UpdateRecordType} from "@src/contentscripts/shake";
+import {resourceFromHex} from "@src/util/records";
 import {getBidBlind, getTXAction} from "@src/util/transaction";
 import {setInfo} from "@src/ui/ducks/node";
 import nodeService from "../node";
@@ -61,6 +62,30 @@ const bdb = require("bdb");
 const DB = require("bdb/lib/db");
 const layout = require("hsd/lib/wallet/layout").txdb;
 const {Resource} = require("hsd/lib/dns/resource");
+
+type ResourceOpts = {
+  // Records as hsd JSON, as dApps send them.
+  data?: {
+    records: UpdateRecordType[];
+  };
+  // The encoded resource as hex. The wallet's own pages send this, so records
+  // nobody edited (and a queued transaction's records on a fee change) go
+  // back byte for byte instead of through hsd's JSON form, which can't
+  // express everything the chain holds. Takes precedence over data.
+  raw?: string;
+};
+
+// Resource bytes for a REGISTER or UPDATE covenant.
+const resourceBytes = (opts: ResourceOpts): Buffer => {
+  if (opts.raw !== undefined) return resourceFromHex(opts.raw);
+
+  const raw = Resource.fromJSON(opts.data).encode();
+
+  if (raw.length > rules.MAX_RESOURCE_SIZE)
+    throw new Error("Resource exceeds maximum size.");
+
+  return raw;
+};
 
 const {Device} = USB;
 const blake2b = require("bcrypto/lib/blake2b");
@@ -717,11 +742,21 @@ class WalletService extends GenericService {
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
     const res = await this.exec("node", "getNameInfo", name);
-    const {result} = res || {};
-    const {info} = result || {};
+
+    // No result means the RPC call itself failed, which says nothing about
+    // the name.
+    if (!res || !res.result) {
+      const reason = res?.error?.message;
+      throw new Error(
+        reason
+          ? `The node returned an error: ${reason}`
+          : "The node didn't return this name's details. Try again."
+      );
+    }
 
     // getnameinfo returns no info for a name it doesn't know, or one that has
     // expired.
+    const {info} = res.result;
     if (!info) {
       throw new Error("The node has no record of this name. It may have expired.");
     }
@@ -1343,17 +1378,14 @@ class WalletService extends GenericService {
     return createdTx.toJSON();
   };
 
-  createRegister = async (opts: {
+  createRegister = async (opts: ResourceOpts & {
     name: string;
-    data: {
-      records: UpdateRecordType[];
-    };
     rate?: number;
   }) => {
-    const {name, data, rate} = opts;
+    const {name, rate} = opts;
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
-    const resource = Resource.fromJSON(data);
+    const raw = resourceBytes(opts);
 
     if (!rules.verifyName(name)) throw new Error("Invalid name.");
 
@@ -1396,16 +1428,7 @@ class WalletService extends GenericService {
     output.covenant.pushHash(nameHash);
     output.covenant.pushU32(ns.height);
 
-    if (resource) {
-      const raw = resource.encode();
-
-      if (raw.length > rules.MAX_RESOURCE_SIZE)
-        throw new Error("Resource exceeds maximum size.");
-
-      output.covenant.push(raw);
-    } else {
-      output.covenant.push(Buffer.alloc(0));
-    }
+    output.covenant.push(raw);
 
     let renewalHeight = height - this.network.names.renewalMaturity * 2;
 
@@ -1428,14 +1451,15 @@ class WalletService extends GenericService {
     return createdTx.toJSON();
   };
 
-  createUpdate = async (opts: {
+  createUpdate = async (opts: ResourceOpts & {
     name: string;
-    data: {
-      records: UpdateRecordType[];
-    };
+    // The name's resource as hex when the records were loaded for editing.
+    // If set and the name's current data differs, the update is refused
+    // rather than overwrite records changed in the meantime.
+    originalHex?: string;
     rate?: number;
   }) => {
-    const {name, data, rate} = opts;
+    const {name, originalHex, rate} = opts;
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
     const latestBlockNow = await this.exec("node", "getLatestBlock");
@@ -1443,7 +1467,7 @@ class WalletService extends GenericService {
 
     await this.addNameState(name);
 
-    const resource = Resource.fromJSON(data);
+    const raw = resourceBytes(opts);
 
     if (!rules.verifyName(name)) throw new Error("Invalid name.");
 
@@ -1454,6 +1478,15 @@ class WalletService extends GenericService {
     const network = this.network;
 
     if (!ns) throw new Error("Auction not found.");
+
+    if (
+      originalHex != null &&
+      ns.data.toString("hex") !== String(originalHex).toLowerCase()
+    ) {
+      throw new Error(
+        "The records changed since you opened this page. Reload it and make your changes again."
+      );
+    }
 
     const {hash, index} = ns.owner;
     const coin = await wallet.getCoin(hash, index);
@@ -1484,11 +1517,6 @@ class WalletService extends GenericService {
     ) {
       throw new Error("Name must be registered.");
     }
-
-    const raw = resource.encode();
-
-    if (raw.length > rules.MAX_RESOURCE_SIZE)
-      throw new Error("Resource exceeds maximum size.");
 
     const output = new Output();
     output.address = coin.address;

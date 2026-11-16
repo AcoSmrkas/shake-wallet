@@ -79,6 +79,12 @@
       color: variables.$error-red;
       margin-top: .5rem;
     }
+
+    &__warning {
+      @extend %small-font;
+      color: variables.$secondary-text;
+      margin-top: .5rem;
+    }
   }
 
   &__row {
