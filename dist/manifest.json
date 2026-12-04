@@ -2,7 +2,7 @@
     "manifest_version": 3,
     "name": "Shake Wallet",
     "description": "Chrome Extension for Handshake",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "minimum_chrome_version": "102",
     "action": {
         "default_icon": "icon-16.png",
