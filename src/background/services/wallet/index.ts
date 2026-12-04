@@ -112,7 +112,9 @@ declare interface WalletService {
   _getNameNonce: number;
   _txsSignature: string | null;
   _loggedHiddenNames: Set<string>;
-  _lastSkipped: string[];
+  _skippedByWallet: Map<string, string[]>;
+  _syncStatus: {walletId: string; failed: boolean; skipped: number} | null;
+  _selectionGen: number;
   _reconciledNames: Set<string>;
   forceStopRescan: boolean;
   nodeService: any;
@@ -144,7 +146,9 @@ class WalletService extends GenericService {
     this._getNameNonce = 0;
     this._txsSignature = null;
     this._loggedHiddenNames = new Set();
-    this._lastSkipped = [];
+    this._skippedByWallet = new Map();
+    this._syncStatus = null;
+    this._selectionGen = 0;
     this._reconciledNames = new Set();
     this.nodeService = nodeService;
   }
@@ -233,16 +237,30 @@ class WalletService extends GenericService {
   };
 
   getState = async () => {
-    const tip = await this.wdb.getTip();
+    // wipe() (Reset Wallet) deletes the tip records and nothing in the scan
+    // path writes them back, so getTip() throws until the worker restarts.
+    // Throwing here made every pushState() fail silently for that whole
+    // rescan, and fetchWalletState fail in a freshly opened popup.
+    let tip = {hash: "", height: -1, time: -1};
+    try {
+      const t = await this.wdb.getTip();
+      tip = {hash: t.hash.toString("hex"), height: t.height, time: t.time};
+    } catch (e) {
+      // Leave the placeholder; nothing in the popup reads the wallet tip.
+    }
+    // The outcome of the last finished sync, for the header's status color.
+    // Keyed by wallet so a switch does not show another wallet's result.
+    const sync =
+      this._syncStatus && this._syncStatus.walletId === this.selectedID
+        ? this._syncStatus
+        : null;
     return {
       selectedID: this.selectedID,
       locked: this.locked,
-      tip: {
-        hash: tip.hash.toString("hex"),
-        height: tip.height,
-        time: tip.time,
-      },
+      tip,
       rescanning: this.rescanning,
+      // null until a sync of this wallet has finished.
+      lastSync: sync ? {failed: sync.failed, skipped: sync.skipped} : null,
       watchOnly: this.watchOnly,
     };
   };
@@ -331,6 +349,15 @@ class WalletService extends GenericService {
       setReceiveAddress(await this.getWalletReceiveAddress(walletOptions))
     );
 
+    this._setSelectedID(id);
+  };
+
+  // Every change of selection bumps _selectionGen. A scan derives each
+  // address window from this.selectedID as it goes, so comparing ids at the
+  // end missed a switch away and back mid-scan; comparing generations does
+  // not.
+  _setSelectedID = (id: string) => {
+    if (this.selectedID !== id) this._selectionGen++;
     this.selectedID = id;
   };
 
@@ -358,12 +385,16 @@ class WalletService extends GenericService {
     for (const id of ids) {
       await del(this.store, `latest_block_${id}`);
       await del(this.store, `tx_queue_${id}`);
+      await del(this.store, `sync_skipped_${id}`);
     }
 
     // Clear any stale rescanning flag. The caller kicks off a fresh rescan
     // once this returns (firing it here races with the wipe committing), which
-    // rebuilds the index via the insert path.
+    // rebuilds the index via the insert path. The last sync's outcome no
+    // longer describes the wiped index either.
     this.rescanning = false;
+    this._syncStatus = null;
+    this._skippedByWallet.clear();
     this.pushState();
 
     return {ok: true};
@@ -489,6 +520,8 @@ class WalletService extends GenericService {
     this.domains = null;
     await del(this.store, `latest_block_${walletName}`);
     await del(this.store, `tx_queue_${walletName}`);
+    await del(this.store, `sync_skipped_${walletName}`);
+    this._skippedByWallet.delete(walletName);
 
     // Select another wallet if one remains, otherwise clear the selection so
     // the app returns to onboarding.
@@ -499,7 +532,7 @@ class WalletService extends GenericService {
     if (remaining.length) {
       await this.selectWallet(remaining[0]);
     } else {
-      this.selectedID = "";
+      this._setSelectedID("");
       this.locked = true;
       this.passphrase = undefined;
       this.emit("locked");
@@ -2868,6 +2901,7 @@ class WalletService extends GenericService {
     // Pinned, so switching wallets mid-scan cannot stamp the new wallet as
     // synced to tip on the strength of a scan of the old one.
     const walletId = this.selectedID;
+    const gen = this._selectionGen;
 
     await this.pushShakeMessage("Start rescanning...");
     const latestBlockEnd = await this.exec("node", "getLatestBlock");
@@ -2877,9 +2911,27 @@ class WalletService extends GenericService {
     const transactions: any[] = receiveTXs.concat(changeTXs);
     await this.wdb.watch();
     const skipped = await this.insertTransactions(transactions);
-    await put(this.store, `latest_block_${walletId}`, latestBlockEnd);
 
-    this._lastSkipped = skipped;
+    // A switch during the scan means some address windows came from another
+    // wallet, so it proves nothing about this one: do not mark it synced.
+    if (this._selectionGen !== gen) return skipped;
+
+    // Persisted with the height it belongs to, so the header can still say
+    // so after a worker restart, when nothing new triggers another scan.
+    // Written first: if the worker dies between the two, the height is still
+    // old and the next check rescans instead of trusting a stale list.
+    this._skippedByWallet.set(walletId, skipped);
+    await put(this.store, `sync_skipped_${walletId}`, skipped);
+    await put(this.store, `latest_block_${walletId}`, latestBlockEnd);
+    return skipped;
+  };
+
+  _getSkipped = async (walletId: string): Promise<string[]> => {
+    const cached = this._skippedByWallet.get(walletId);
+    if (cached) return cached;
+    const stored = await get(this.store, `sync_skipped_${walletId}`);
+    const skipped = Array.isArray(stored) ? stored : [];
+    this._skippedByWallet.set(walletId, skipped);
     return skipped;
   };
 
@@ -2888,16 +2940,37 @@ class WalletService extends GenericService {
   // them a direct call could run concurrently with a poller scan, and a throw
   // left rescanning latched true so every later sync declined at the guard.
   fullRescan = async (start = 0): Promise<string[]> => {
-    if (this.rescanning) return this._lastSkipped;
+    if (this.rescanning) {
+      return this._skippedByWallet.get(this.selectedID) || [];
+    }
 
     this.rescanning = true;
 
+    const walletId = this.selectedID;
+    const gen = this._selectionGen;
+    let skipped: string[] | null = null;
+    let failed = false;
+
     try {
       await this.pushState();
-      return await this._runFullRescan(start);
+      skipped = await this._runFullRescan(start);
+      return skipped;
+    } catch (e: any) {
+      // A user stop is not a failure; it leaves the last outcome standing.
+      if (e?.message !== "rescan stopped.") failed = true;
+      throw e;
     } finally {
       this.rescanning = false;
       this.forceStopRescan = false;
+      // A wallet switch during the scan leaves it unclear which wallet the
+      // result describes; record nothing and let the next check settle it.
+      if ((skipped || failed) && this._selectionGen === gen) {
+        this._syncStatus = {
+          walletId,
+          failed,
+          skipped: skipped ? skipped.length : 0,
+        };
+      }
       await this.pushState();
       await this.pushShakeMessage("");
     }
@@ -2906,6 +2979,8 @@ class WalletService extends GenericService {
   checkForRescan = async () => {
     if (!this.selectedID || this.rescanning || this.locked) return;
 
+    const walletId = this.selectedID;
+    const gen = this._selectionGen;
     let didRescan = false;
     let failed = false;
     let stopped = false;
@@ -2914,9 +2989,9 @@ class WalletService extends GenericService {
     this.rescanning = true;
 
     try {
-      // Inside the try. pushState reads the wallet tip, which is missing
-      // after a reset until the next scan rebuilds it; outside, that threw
-      // with the flag already set and stalled sync permanently.
+      // Inside the try. pushState used to throw on the tip that a reset
+      // leaves missing (getState now tolerates it); outside, that threw with
+      // the flag already set and stalled sync permanently.
       await this.pushState();
       await this.pushShakeMessage("Checking status...");
 
@@ -2928,13 +3003,14 @@ class WalletService extends GenericService {
       const latestBlockNow = await this.exec("node", "getLatestBlock");
       const latestBlockLast = await get(
         this.store,
-        `latest_block_${this.selectedID}`
+        `latest_block_${walletId}`
       );
 
       if (latestBlockLast && latestBlockLast.height >= latestBlockNow.height) {
         // Nothing new to scan, so nothing has repaired an earlier failure
-        // either — carry the last scan's casualties forward.
-        skipped = this._lastSkipped;
+        // either — carry the last scan's casualties forward, if that scan was
+        // of this wallet and not one the user has since switched away from.
+        skipped = await this._getSkipped(walletId);
       } else {
         // Catching up used to walk the missed blocks whenever the gap was 100
         // or less, and only fall back to this when it was larger. That had it
@@ -2964,6 +3040,11 @@ class WalletService extends GenericService {
       }
     } finally {
       this.rescanning = false;
+      // As in fullRescan: after a switch mid-check the scan may have run on
+      // the other wallet, so the result is not recorded against either.
+      if (!stopped && this._selectionGen === gen) {
+        this._syncStatus = {walletId, failed, skipped: skipped.length};
+      }
       await this.pushState();
 
       // A sync can confirm a name covenant, so both cached views are stale by

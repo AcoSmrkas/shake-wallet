@@ -35,7 +35,9 @@ import Select from "@src/ui/components/Select";
 import {EXPLORERS} from "@src/util/explorer";
 import {useExplorer, setExplorer} from "@src/ui/ducks/app";
 
-const pkg = require("../../../../package.json");
+// The manifest is the version the store and chrome://extensions show;
+// package.json was never kept in step with it.
+const APP_VERSION = chrome.runtime.getManifest().version;
 
 const AUTO_LOCK_CHOICES = [
   {value: "1", children: "1 minute"},
@@ -155,7 +157,7 @@ export default function Settings(): ReactElement {
             <SecurityContent />
           </Route>
           <Route path="/settings/about">
-            <SettingGroup name="Version">{pkg.version}</SettingGroup>
+            <SettingGroup name="Version">{APP_VERSION}</SettingGroup>
           </Route>
           <Route path="/settings/sign-message">
             <SignMessageContent />
@@ -235,7 +237,7 @@ function GeneralContent(): ReactElement {
           active: multiAccountsEnabled,
         }}
       >
-        <small><b>Warning: </b>Any transactions made from non-default accounts will not be visible in Bob Desktop as it does not support multi-accounts yet.</small>
+        <small>Use more than one account per wallet. Funds in extra accounts only show up in wallets that support multiple accounts.</small>
       </SettingGroup>
     </>
   );

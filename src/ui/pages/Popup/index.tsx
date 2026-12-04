@@ -73,7 +73,18 @@ export default function Popup(): ReactElement {
         await dispatch(fetchWallets());
         await dispatch(fetchWalletIDs());
         await dispatch(fetchWalletState());
+      } catch (e) {
+        console.error(e);
+      }
+      // Separate, so one failure cannot skip the others. The header reads a
+      // missing height as "node unreachable", and a node that is down used
+      // to leave the explorer and multi-account settings unloaded too.
+      try {
         await dispatch(fetchLatestBlock());
+      } catch (e) {
+        console.error(e);
+      }
+      try {
         await dispatch(fetchMultiAccountsEnabled());
         await dispatch(fetchExplorer());
       } catch (e) {

@@ -23,6 +23,7 @@ import ShakeIcon from "@src/static/icons/shake-black.svg";
 import {USB} from "hsd-ledger/lib/hsd-ledger-browser";
 import {getAppVersion, getAccountXpub} from "@src/util/withLedger";
 import {isSupported} from "@src/util/webUSB";
+import {isMobileBrowser, openInTab} from "@src/util/platform";
 import {
   LEDGER_MINIMUM_VERSION,
   LEDGER_USB_VENDOR_ID,
@@ -32,6 +33,30 @@ const {Device} = USB;
 const usb = navigator.usb;
 const ONE_MINUTE = 60000;
 const network = process.env.NETWORK_TYPE || "main";
+
+// On desktop the steps open in their own tab, so the toolbar popup closing
+// on blur cannot throw away a half-typed seed. Mobile browsers already show
+// the popup as a full page, so there the steps run in place.
+function startOnboarding(
+  history: ReturnType<typeof useHistory>,
+  type: "create" | "import"
+) {
+  if (isMobileBrowser()) {
+    history.push(`/onboarding/terms?type=${type}`);
+  } else {
+    openInTab(`#onboarding/terms?type=${type}`);
+  }
+}
+
+// Closing a desktop onboarding tab discards it. In place, window.close()
+// would shut the wallet itself, so go back to it instead.
+function closeOnboarding(history: ReturnType<typeof useHistory>) {
+  if (isMobileBrowser()) {
+    history.push("/");
+  } else {
+    window.close();
+  }
+}
 
 export default function Onboarding(): ReactElement {
   const [onboardingType, setOnboardingType] = useState<
@@ -79,6 +104,7 @@ export default function Onboarding(): ReactElement {
         <Route path="/onboarding/terms">
           <Terms
             onCreateNewWallet={() => setOnboardingType("create")}
+            onNoType={() => setOnboardingType((t) => t || "create")}
             onImportWallet={() => setOnboardingType("import")}
             onConnectWallet={() => setOnboardingType("connect")}
             isConnectLedger={onboardingType === "connect"}
@@ -167,26 +193,12 @@ function Welcome(props: {}): ReactElement {
         </small>
       </OnboardingModalContent>
       <OnboardingModalFooter>
-        <Button
-          onClick={() => {
-            chrome.tabs.create({
-              url:
-                chrome.runtime.getURL("popup.html") +
-                `#onboarding/terms?type=create`,
-            });
-          }}
-        >
+        <Button onClick={() => startOnboarding(history, "create")}>
           Create a new wallet
         </Button>
         <Button
           btnType={ButtonType.secondary}
-          onClick={() => {
-            chrome.tabs.create({
-              url:
-                chrome.runtime.getURL("popup.html") +
-                `#onboarding/terms?type=import`,
-            });
-          }}
+          onClick={() => startOnboarding(history, "import")}
         >
           Import a wallet
         </Button>
@@ -209,6 +221,7 @@ function Welcome(props: {}): ReactElement {
 
 function Terms(props: {
   onCreateNewWallet: () => void;
+  onNoType: () => void;
   onImportWallet: () => void;
   onConnectWallet: () => void;
   isConnectLedger: boolean;
@@ -236,16 +249,30 @@ function Terms(props: {
       props.onImportWallet();
     } else if (onboardingType === "connect") {
       props.onConnectWallet();
-    } else {
+    } else if (onboardingType === "create") {
       props.onCreateNewWallet();
+    } else {
+      props.onNoType();
     }
   }, []);
 
   return (
     <OnboardingModal>
       <OnboardingModalHeader
-        backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
-        onClose={initialized ? () => window.close() : undefined}
+        // In place (mobile) Welcome is one step back. A desktop onboarding
+        // tab starts here, so there is nothing to go back to; the arrow used
+        // to show there and do nothing.
+        backBtn={
+          isMobileBrowser() ? (
+            <Icon fontAwesome="fa-arrow-left" size={1.25} />
+          ) : undefined
+        }
+        onBack={
+          isMobileBrowser()
+            ? () => history.push("/onboarding/welcome")
+            : undefined
+        }
+        onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={1}
         maxStep={props.isConnectLedger ? 4 : 5}
       />
@@ -328,7 +355,7 @@ function NameYourWallet(props: {
       <OnboardingModalHeader
         backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={onBack}
-        onClose={initialized ? () => window.close() : undefined}
+        onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={2}
         maxStep={props.isConnectLedger ? 4 : 5}
       />
@@ -413,7 +440,7 @@ function CreatePassword(props: {
       <OnboardingModalHeader
         backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={() => history.push("/onboarding/name-your-wallet")}
-        onClose={initialized ? () => window.close() : undefined}
+        onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={3}
         maxStep={props.isConnectLedger ? 4 : 5}
       />
@@ -486,7 +513,7 @@ function SeedWarning(props: {isImporting: boolean}): ReactElement {
       <OnboardingModalHeader
         backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={() => history.push("/onboarding/create-password")}
-        onClose={initialized ? () => window.close() : undefined}
+        onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={4}
         maxStep={5}
       />
@@ -554,7 +581,7 @@ function RevealSeedphrase(props: {
       <OnboardingModalHeader
         backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={() => history.push("/onboarding/seedphrase-warning")}
-        onClose={initialized ? () => window.close() : undefined}
+        onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={5}
         maxStep={5}
       />
@@ -675,7 +702,7 @@ function ConfirmSeedphrase(props: {
       <OnboardingModalHeader
         backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={onBack}
-        onClose={initialized ? () => window.close() : undefined}
+        onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={5}
         maxStep={5}
       />
@@ -854,7 +881,7 @@ function ConnectLedger(props: {
       <OnboardingModalHeader
         backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={() => history.push("/onboarding/create-password")}
-        onClose={initialized ? () => window.close() : undefined}
+        onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={4}
         maxStep={4}
       />

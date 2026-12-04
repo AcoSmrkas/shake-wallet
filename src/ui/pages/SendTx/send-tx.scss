@@ -27,15 +27,18 @@
     @extend %col-nowrap;
     margin-top: 1rem;
 
+    // Same label spacing as the Input labels above, which have no side
+    // padding; this one was indented by half a rem.
     &__label {
       @extend %small-font;
       color: $label-text;
-      padding: 0 0.5rem 0.25rem;
+      padding: 0 0 0.5rem;
       cursor: default;
     }
 
     &__content {
       @extend %row-nowrap;
+      align-items: stretch;
 
       .select-group {
         flex: 1 1 auto;
@@ -46,6 +49,23 @@
       .input-group {
         flex: 1 1 auto;
         width: 0;
+      }
+
+      // Styled like the input beside it: same height, square corners and
+      // underline, instead of a rounded box a few pixels shorter.
+      select {
+        box-sizing: border-box;
+        height: 100%;
+        width: 100%;
+        padding: 0.5rem;
+        border: none;
+        border-bottom: 1px solid $border-gray;
+        border-radius: 0.125rem;
+
+        &:focus-within {
+          border: none;
+          border-bottom: 1px solid $primary-blue;
+        }
       }
     }
   }

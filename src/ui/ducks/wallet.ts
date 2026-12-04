@@ -47,6 +47,8 @@ type State = {
   locked: boolean;
   receiveAddress: string;
   rescanning: boolean;
+  // Outcome of the last finished sync of this wallet; null until one ends.
+  lastSync: {failed: boolean; skipped: number} | null;
   watchOnly: boolean;
   tip: {
     hash: string;
@@ -75,6 +77,7 @@ const initialState: State = {
   locked: true,
   receiveAddress: "",
   rescanning: false,
+  lastSync: null,
   watchOnly: false,
   tip: {
     hash: "",
@@ -304,6 +307,7 @@ export default function wallet(state = initialState, action: Action): State {
         locked: action.payload.locked,
         tip: action.payload.tip,
         rescanning: action.payload.rescanning,
+        lastSync: action.payload.lastSync || null,
         watchOnly: action.payload.watchOnly,
       };
     case ActionType.SET_ACCOUNT_NAMES:
@@ -362,6 +366,7 @@ export const useWalletState = () => {
       locked: state.wallet.locked,
       tip: state.wallet.tip,
       rescanning: state.wallet.rescanning,
+      lastSync: state.wallet.lastSync,
       watchOnly: state.wallet.watchOnly,
     };
   }, deepEqual);

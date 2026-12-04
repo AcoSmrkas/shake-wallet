@@ -1,11 +1,39 @@
 @use "../../../../src/util/variables";
 
 .wallet-menu {
-  border: 1px solid variables.$border-gray;
-  border-radius: 50%;
   position: relative;
   cursor: pointer;
   z-index: 300;
+
+  // The avatar alone did not read as a menu; the chevron says it opens one.
+  &__trigger {
+    @extend %row-nowrap;
+    align-items: center;
+    background-color: variables.$white;
+    border: 1px solid variables.$border-gray;
+    border-radius: 1.25rem;
+    padding-right: .5rem;
+    transition: border-color 150ms ease-in-out;
+
+    &:hover,
+    &--open {
+      border-color: variables.$primary-blue;
+    }
+
+    .identicon {
+      flex: 0 0 auto;
+    }
+  }
+
+  &__chevron {
+    color: variables.$secondary-text;
+    margin-left: .25rem;
+    transition: transform 150ms ease-in-out;
+
+    .wallet-menu__trigger--open & {
+      transform: rotate(180deg);
+    }
+  }
 
   &__overlay {
     position: fixed;

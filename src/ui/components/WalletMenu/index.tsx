@@ -15,7 +15,9 @@ import postMessage from "@src/util/postMessage";
 import MessageTypes from "@src/util/messageTypes";
 import "./wallet-menu.scss";
 import Icon from "@src/ui/components/Icon";
+import classNames from "classnames";
 import {useDispatch} from "react-redux";
+import {isMobileBrowser, openInTab, useIsToolbarPopup} from "@src/util/platform";
 
 export default function WalletMenu(): ReactElement {
   const wallets = useWallets();
@@ -29,6 +31,7 @@ export default function WalletMenu(): ReactElement {
   >([]);
   const [currentAddress, setCurrentAddress] = useState<string>("");
   const [isOpen, setOpen] = useState(false);
+  const canExpand = useIsToolbarPopup() && !isMobileBrowser();
 
   useEffect(() => {
     (async function onAppHeaderMount() {
@@ -67,7 +70,19 @@ export default function WalletMenu(): ReactElement {
   return (
     <>
       <div className="wallet-menu" onClick={() => setOpen(!isOpen)}>
-        <Identicon value={currentAddress} />
+        <div
+          className={classNames("wallet-menu__trigger", {
+            "wallet-menu__trigger--open": isOpen,
+          })}
+          title="Wallets and settings"
+        >
+          <Identicon value={currentAddress} />
+          <Icon
+            className="wallet-menu__chevron"
+            fontAwesome="fa-chevron-down"
+            size={0.625}
+          />
+        </div>
         {isOpen && (
           <div
             className="wallet-menu__overlay"
@@ -143,6 +158,18 @@ export default function WalletMenu(): ReactElement {
               >
                 <Icon fontAwesome="fa-lock" size={1} />
                 <div className="wallet-menu__menu__row__name">Lock Wallet</div>
+              </div>
+            )}
+            {canExpand && (
+              <div
+                className="wallet-menu__menu__row"
+                onClick={() => {
+                  openInTab(window.location.hash);
+                  window.close();
+                }}
+              >
+                <Icon fontAwesome="fa-expand" size={1} />
+                <div className="wallet-menu__menu__row__name">Expand View</div>
               </div>
             )}
             <div

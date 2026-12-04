@@ -48,7 +48,7 @@ export function SendButton(): ReactElement {
     <HomeActionButton
       color="blue"
       text="Send"
-      fontAwesome="fa-paper-plane"
+      fontAwesome="fa-arrow-up"
       onClick={() => history.push('/send')}
     />
   )
@@ -61,7 +61,7 @@ export function ReceiveButton(): ReactElement {
     <HomeActionButton
       color="blue"
       text="Receive"
-      fontAwesome="fa-qrcode"
+      fontAwesome="fa-arrow-down"
       onClick={() => history.push('/receive')}
     />
   )

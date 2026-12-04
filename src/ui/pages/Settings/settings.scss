@@ -45,22 +45,36 @@
 
   &__row {
     @extend %row-nowrap;
+    align-items: center;
     justify-content: space-between;
   }
 
   &__children {
     @extend %row-nowrap;
-    margin-right: 0.5rem;
+    margin-right: 0.75rem;
     width: 100%;
   }
 
   &__actions {
     @extend %row-nowrap;
+    flex: 0 0 auto;
+    align-items: center;
     justify-content: flex-end;
+    gap: 0.5rem;
+
+    // One size for every control in this column. The buttons used to stretch
+    // to the height of their description, so rows with longer text got
+    // taller buttons than their neighbours.
+    .button,
+    select {
+      box-sizing: border-box;
+      height: 2.25rem;
+      min-width: 7rem;
+    }
 
     .button {
-      height: auto;
-      padding: 0.25rem 0.75rem;
+      justify-content: center;
+      padding: 0 0.75rem;
 
       .loader {
         height: 1.1875rem !important;
