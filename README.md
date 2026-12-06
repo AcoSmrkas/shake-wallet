@@ -1,14 +1,12 @@
 # Shake Wallet
 
-Handshake wallet in the browser 
+Handshake wallet in the browser
 
-[Chrome Web Store](https://chrome.google.com/webstore/detail/bob-extension/ogcmjchbmdichlfelhmceldndgmgpcem)
-
-![home](https://user-images.githubusercontent.com/8507735/115999984-2f7e7100-a5a3-11eb-98f3-9a82329c11c2.png)
+[Chrome Web Store](https://chromewebstore.google.com/detail/shake-wallet/mjjjcbjgeiigcajppjbceofojddmomla)
 
 ### Note about wallet rescan
 
-Shake Wallet uses the address indexer to make wallet rescan faster and more performant on our hosted infrastructure. However, this will expose all addresses related to your wallet to our backend. We do not keep any logs containing your addresses. If privacy is a concern, you may point RPC to a different `hsd` node (including Bob Desktop!) in settings prior to importing your wallet.
+Shake Wallet uses the hsd address indexer to make wallet rescan fast. By default each install is assigned one of a few community-hosted `hsd` nodes, so the addresses in your wallet are visible to whoever runs that node. Shake Wallet does not operate these nodes. If privacy is a concern, point RPC to your own `hsd` node (run with `--index-tx` and `--index-address`) in settings before importing your wallet.
 
 ## Development
 
@@ -56,7 +54,6 @@ const balance = await wallet.getBalance();
 Once a name is available, a sendopen transaction starts the opening phase.
 
 ```js
-// Shake uses the same
 const wallet = await shake.connect();
 const tx = await wallet.sendOpen('silverhand');
 ```
@@ -74,7 +71,6 @@ Params:
 | lockup  | Required  | amount to lock up to blind your bid (must be greater than bid amount) |
 
 ```js
-// Shake uses the same
 const wallet = await shake.connect();
 const tx = await wallet.sendBid('silverhand', 100, 150);
 ```
@@ -90,7 +86,6 @@ Params:
 | name  | Required  | name to reveal bid for |
 
 ```js
-// Shake uses the same
 const wallet = await shake.connect();
 const tx = await wallet.sendReveal('silverhand');
 ```
@@ -106,7 +101,6 @@ Params:
 | name  | Required  | name to redeem bid for |
 
 ```js
-// Shake uses the same
 const wallet = await shake.connect();
 const tx = await wallet.sendRedeem('silverhand');
 ```
@@ -123,7 +117,6 @@ Params:
 | data  | Required  | [JSON-encoded resource](https://hsd-dev.org/api-docs/#resource-object) |
 
 ```js
-// Shake uses the same
 const wallet = await shake.connect();
 const tx = await wallet.sendUpdate('silverhand', [ 
   {
