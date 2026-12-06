@@ -39,6 +39,11 @@
   }
 }
 
+// A long URL in the terms makes the box scroll sideways on a phone.
+html.is-mobile .terms__contentbox {
+  overflow-wrap: anywhere;
+}
+
 .reveal-seed {
   margin-top: .5rem;
   display: grid;

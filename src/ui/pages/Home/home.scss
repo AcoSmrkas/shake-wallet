@@ -187,3 +187,11 @@
     }
   }
 }
+
+// Mobile has no card (see popup.scss), so the pinned tabs go where they do in
+// the toolbar popup.
+html.is-mobile .home--fixed-header .home__list__header {
+  top: 66px;
+  width: 100%;
+  margin: 0;
+}

@@ -54,3 +54,34 @@ a {
   }
 }
 
+// Mobile browsers (html.is-mobile, set in popup.tsx) show popup.html as a full
+// page. The card above is taller than a phone screen, and with overflow hidden
+// the Unlock button was cut off. Worse, when the browser scrolled the page to
+// bring the password field above the keyboard, nothing could scroll it back,
+// so the header stayed off-screen until a reload. Here the app fills the
+// screen exactly, so the page has nothing to scroll. Heights are 100% rather
+// than 100vh, which on Android counts the space under the URL bar. If a page
+// is still taller than a small screen, it can be scrolled.
+html.is-mobile {
+  &,
+  body,
+  #popup {
+    height: 100%;
+  }
+
+  body {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .popup,
+  .popup__loading {
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    margin: 0;
+    border: 0;
+    box-shadow: none;
+  }
+}
+

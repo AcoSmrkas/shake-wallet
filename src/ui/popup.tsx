@@ -4,6 +4,14 @@ import Popup from "@src/ui/pages/Popup";
 import {Provider} from "react-redux";
 import configureAppStore from "@src/ui/store/configureAppStore";
 import {HashRouter} from "react-router-dom";
+import {isMobileBrowser} from "@src/util/platform";
+
+// Set before the first render: popup.scss sizes the app to the screen on
+// mobile, where popup.html opens as a full page, instead of as the desktop
+// card.
+if (isMobileBrowser()) {
+  document.documentElement.classList.add("is-mobile");
+}
 
 const store = configureAppStore();
 
