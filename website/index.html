@@ -277,6 +277,13 @@
                 <li>Sites can now read how much you can spend right now, without HNS locked in names and bids or mining rewards that are still too new to spend.</li>
                 <li>If you switch wallets while a transaction is being prepared, it is cancelled. It can no longer be paid by, or end up in, the other wallet.</li>
                 <li>Renaming an account, or giving its old name to a new one, no longer affects which account pays. A name that is already taken is refused with a message.</li>
+                <li>Syncing now covers all your accounts, not only the first one. Deposits from outside show up in each of them, and an account you add back after restoring a wallet gets its full history.</li>
+                <li>A pending transaction no longer disappears from the list when an earlier one it depends on confirms.</li>
+                <li>If the network replaces a block, the next sync corrects your balance and activity. A payment that was only in the old block is no longer counted.</li>
+                <li>Reset Wallet keeps the values of your bids, so they can still be revealed, and it is safe to use while the wallet is syncing.</li>
+                <li>Sending your whole balance works. It used to stop with "Operation failed."</li>
+                <li>If you remove a wallet and later restore it from its recovery phrase, it can send again. It used to stop with "Assertion failed."</li>
+                <li>Removing a wallet while it is syncing no longer freezes the wallet.</li>
                 <li>The setup screens have even spacing and the same back arrow everywhere, and Back on a name's page works when you click the word.</li>
             </ul>
         </article>
