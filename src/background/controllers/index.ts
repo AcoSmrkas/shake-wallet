@@ -283,7 +283,7 @@ function dappQueuedRequest(
     // Checked before claiming the slot, so a site that is not connected
     // cannot hold it.
     const origin = await requireConnected(app, sender, {unlocked: false});
-    const {selectedID} = await app.exec("wallet", "getState");
+    const {selectedID, selection} = await app.exec("wallet", "getState");
 
     return new Promise((resolve, reject) => {
       let req: DappRequest;
@@ -305,9 +305,9 @@ function dappQueuedRequest(
         if (req.settled) return;
 
         // The tx was built from the selected wallet's coins; if the user
-        // switched wallet meanwhile it belongs to neither.
+        // switched wallet meanwhile, even back again, it may be another's.
         const state = await app.exec("wallet", "getState");
-        if (state.selectedID !== req.walletId) throw new Error("wallet changed.");
+        if (state.selection !== selection) throw new Error("wallet changed.");
 
         // With the window still open the user sees a submit error and can
         // retry or reject; whileSubmitting reports it if nobody is left.
@@ -421,7 +421,7 @@ export const dappControllers: {[type: string]: Controller} = {
 
   [MessageTypes.GET_WALLET_BALANCE]: async (app, message, sender) => {
     await requireConnected(app, sender);
-    return app.exec("wallet", "getWalletBalance");
+    return app.exec("wallet", "getDappBalance");
   },
 
   [MessageTypes.GET_WALLET_RECEIVE_ADDRESS]: async (app, message, sender) => {
@@ -484,6 +484,7 @@ export const dappControllers: {[type: string]: Controller} = {
 
   [MessageTypes.SEND_TX]: dappQueuedRequest("Shake Send", (app, payload) =>
     app.exec("wallet", "createSend", {
+      account: 0,
       rate: +toDollaryDoos(0.01),
       outputs: [
         {
@@ -556,6 +557,18 @@ export const dappControllers: {[type: string]: Controller} = {
   ),
 };
 
+// The wallet the popup showed when it sent the message.
+const shownWallet = (message: MessageAction) => message.meta?.walletId;
+
+// Popup requests that act on the selected wallet go through forWallet, and ones
+// that build a TX through buildForWallet. Ones that only read pass the wallet's
+// id on, since another one may be selected by now. A new one must too.
+const forShown = (method: string): Controller => async (app, message) =>
+  app.exec("wallet", "forWallet", shownWallet(message), method, message.payload);
+
+const buildForShown = (method: string): Controller => async (app, message) =>
+  app.exec("wallet", "buildForWallet", shownWallet(message), method, message.payload);
+
 // Handlers for the extension's own pages. backgroundPage.ts only routes here
 // after isExtensionPage(sender) passes.
 const controllers: {[type: string]: Controller} = {
@@ -567,7 +580,15 @@ const controllers: {[type: string]: Controller} = {
 
     track(app, "Shake Sign with Name");
 
-    return app.exec("wallet", "signMessageWithNameDirect", name, msg, password);
+    return app.exec(
+      "wallet",
+      "forWallet",
+      shownWallet(message),
+      "signMessageWithNameDirect",
+      name,
+      msg,
+      password
+    );
   },
 
   [MessageTypes.GET_PENDING_CONNECT]: async () => {
@@ -627,9 +648,7 @@ const controllers: {[type: string]: Controller} = {
     return app.exec("wallet", "getState");
   },
 
-  [MessageTypes.SELECT_ACCOUNT]: async (app, message) => {
-    return app.exec("wallet", "selectAccount", message.payload);
-  },
+  [MessageTypes.SELECT_ACCOUNT]: forShown("selectAccount"),
 
   // A pending dApp transaction was built from the current wallet's coins and
   // queued in its queue; any of these makes it moot.
@@ -647,8 +666,12 @@ const controllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.REMOVE_WALLET]: async (app, message) => {
-    cancelActiveRequest(app, "wallet changed.", (req) => req.kind === "tx");
-    return app.exec("wallet", "removeWallet", message.payload?.id);
+    const id = shownWallet(message);
+    const {selectedID} = await app.exec("wallet", "getState");
+    if (id === selectedID) {
+      cancelActiveRequest(app, "wallet changed.", (req) => req.kind === "tx");
+    }
+    return app.exec("wallet", "forWallet", id, "removeWallet", id);
   },
 
   [MessageTypes.GENERATE_NEW_MNEMONIC]: async (app, message) => {
@@ -660,13 +683,7 @@ const controllers: {[type: string]: Controller} = {
     return app.exec("wallet", "createWallet", message.payload);
   },
 
-  [MessageTypes.CREATE_NEW_WALLET_ACCOUNT]: async (app, message) => {
-    return app.exec(
-      "wallet",
-      "createWalletAccount",
-      message.payload
-    );
-  },
+  [MessageTypes.CREATE_NEW_WALLET_ACCOUNT]: forShown("createWalletAccount"),
 
   [MessageTypes.GET_WALLETS_INFO]: async (app, message) => {
     return app.exec("wallet", "getWalletsInfo");
@@ -676,7 +693,7 @@ const controllers: {[type: string]: Controller} = {
     return app.exec(
       "wallet",
       "getAccountInfo",
-      message.payload?.accountName,
+      message.payload?.account,
       message.payload?.id
     );
   },
@@ -685,7 +702,7 @@ const controllers: {[type: string]: Controller} = {
     return app.exec(
       "wallet",
       "getAccountKey",
-      message.payload?.accountName,
+      message.payload?.account,
       message.payload?.id
     );
   },
@@ -701,8 +718,10 @@ const controllers: {[type: string]: Controller} = {
   [MessageTypes.RENAME_ACCOUNT]: async (app, message) => {
     return app.exec(
       "wallet",
+      "forWallet",
+      shownWallet(message),
       "renameAccount",
-      message.payload.currentName,
+      message.payload.account,
       message.payload.rename
     );
   },
@@ -716,47 +735,57 @@ const controllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.GET_WALLET_BALANCE]: async (app, message) => {
-    return app.exec("wallet", "getWalletBalance", message.payload);
+    return app.exec(
+      "wallet",
+      "getWalletBalance",
+      message.payload?.id,
+      message.payload?.account
+    );
   },
 
   [MessageTypes.GET_WALLET_INFO]: async (app, message) => {
     return app.exec("wallet", "getWalletInfo", message.payload);
   },
 
-  [MessageTypes.UNLOCK_WALLET]: async (app, message) => {
-    return app.exec("wallet", "unlockWallet", message.payload);
-  },
+  [MessageTypes.UNLOCK_WALLET]: forShown("unlockWallet"),
 
   [MessageTypes.ADD_TX_QUEUE]: async (app, message) => {
     // origin and requestId mark dApp requests; only the background sets them.
-    const {origin, requestId, ...txJSON} = message.payload || {};
-    return app.exec("wallet", "addTxToQueue", txJSON);
+    // walletId is the wallet the TX was built for, see buildForWallet.
+    const {origin, requestId, walletId, ...txJSON} = message.payload || {};
+    return app.exec("wallet", "forWallet", walletId, "addTxToQueue", txJSON);
   },
 
   [MessageTypes.SUBMIT_TX]: async (app, message) => {
     return whileSubmitting(app, () =>
-      app.exec("wallet", "submitTx", {hash: message.payload?.hash})
+      app.exec("wallet", "forWallet", shownWallet(message), "submitTx", {
+        hash: message.payload?.hash,
+      })
     );
   },
 
   [MessageTypes.UPDATE_TX_FROM_QUEUE]: async (app, message) => {
-    return app.exec("wallet", "updateTxFromQueue", message.payload);
+    const {walletId, ...txJSON} = message.payload?.txJSON || {};
+    return app.exec("wallet", "forWallet", walletId, "updateTxFromQueue", {
+      oldJSON: message.payload?.oldJSON,
+      txJSON,
+    });
   },
 
   [MessageTypes.REJECT_TX]: async (app, message) => {
-    return app.exec("wallet", "rejectTx", {hash: message.payload?.hash});
+    return app.exec("wallet", "forWallet", shownWallet(message), "rejectTx", {
+      hash: message.payload?.hash,
+    });
   },
 
-  [MessageTypes.REMOVE_TX_FROM_QUEUE]: async (app, message) => {
-    return app.exec("wallet", "removeTxFromQueue", message.payload);
-  },
+  [MessageTypes.REMOVE_TX_FROM_QUEUE]: forShown("removeTxFromQueue"),
 
   [MessageTypes.UPDATE_TX_QUEUE]: async (app, message) => {
     return app.exec("wallet", "updateTxQueue");
   },
 
   [MessageTypes.GET_TX_QUEUE]: async (app, message) => {
-    return app.exec("wallet", "getTxQueue");
+    return app.exec("wallet", "getTxQueue", message.payload);
   },
 
   [MessageTypes.GET_PENDING_TRANSACTIONS]: async (app, message) => {
@@ -780,9 +809,7 @@ const controllers: {[type: string]: Controller} = {
     return app.exec("wallet", "getTransactions", message.payload);
   },
 
-  [MessageTypes.REVEAL_SEED]: async (app, message) => {
-    return app.exec("wallet", "revealSeed", message.payload);
-  },
+  [MessageTypes.REVEAL_SEED]: forShown("revealSeed"),
 
   [MessageTypes.RESET_DOMAINS]: async (app, message) => {
     return app.exec("wallet", "resetNames");
@@ -797,7 +824,12 @@ const controllers: {[type: string]: Controller} = {
   },
 
   [MessageTypes.GET_BIDS_BY_NAME]: async (app, message) => {
-    return app.exec("wallet", "getBidsByName", message.payload);
+    return app.exec(
+      "wallet",
+      "getBidsByName",
+      message.payload,
+      shownWallet(message)
+    );
   },
 
   [MessageTypes.STOP_RESCAN]: async (app, message) => {
@@ -811,6 +843,8 @@ const controllers: {[type: string]: Controller} = {
   [MessageTypes.GET_NONCE]: async (app, message) => {
     return app.exec(
       "wallet",
+      "forWallet",
+      shownWallet(message),
       "getNonce",
       message.payload.name,
       message.payload.address,
@@ -821,6 +855,8 @@ const controllers: {[type: string]: Controller} = {
   [MessageTypes.IMPORT_NONCE]: async (app, message) => {
     return app.exec(
       "wallet",
+      "forWallet",
+      shownWallet(message),
       "importNonce",
       message.payload.name,
       message.payload.address,
@@ -833,65 +869,51 @@ const controllers: {[type: string]: Controller} = {
       "wallet",
       "getCoin",
       message.payload.hash,
-      message.payload.index
+      message.payload.index,
+      shownWallet(message)
     );
   },
 
   [MessageTypes.GET_DOMAIN_NAME]: async (app, message) => {
-    return app.exec("wallet", "getDomainName", message.payload);
+    return app.exec(
+      "wallet",
+      "getDomainName",
+      message.payload,
+      shownWallet(message)
+    );
   },
 
   [MessageTypes.GET_DOMAIN_NAMES]: async (app, message) => {
     return app.exec("wallet", "getDomainNames", message.payload);
   },
 
-  [MessageTypes.CREATE_OPEN]: async (app, message) => {
-    return app.exec("wallet", "createOpen", message.payload);
-  },
+  [MessageTypes.CREATE_OPEN]: buildForShown("createOpen"),
 
-  [MessageTypes.CREATE_BID]: async (app, message) => {
-    return app.exec("wallet", "createBid", message.payload);
-  },
+  [MessageTypes.CREATE_BID]: buildForShown("createBid"),
 
-  [MessageTypes.CREATE_REVEAL]: async (app, message) => {
-    return app.exec("wallet", "createReveal", message.payload);
-  },
+  [MessageTypes.CREATE_REVEAL]: buildForShown("createReveal"),
 
-  [MessageTypes.CREATE_REDEEM]: async (app, message) => {
-    return app.exec("wallet", "createRedeem", message.payload);
-  },
+  [MessageTypes.CREATE_REDEEM]: buildForShown("createRedeem"),
 
-  [MessageTypes.CREATE_RENEW]: async (app, message) => {
-    return app.exec("wallet", "createRenew", message.payload);
-  },
+  [MessageTypes.CREATE_RENEW]: buildForShown("createRenew"),
 
-  [MessageTypes.CREATE_UPDATE]: async (app, message) => {
-    return app.exec("wallet", "createUpdate", message.payload);
-  },
+  [MessageTypes.CREATE_UPDATE]: buildForShown("createUpdate"),
 
-  [MessageTypes.CREATE_TRANSFER]: async (app, message) => {
-    return app.exec("wallet", "createTransfer", message.payload);
-  },
+  [MessageTypes.CREATE_TRANSFER]: buildForShown("createTransfer"),
 
-  [MessageTypes.CREATE_FINALIZE]: async (app, message) => {
-    return app.exec("wallet", "createFinalize", message.payload);
-  },
+  [MessageTypes.CREATE_FINALIZE]: buildForShown("createFinalize"),
 
-  [MessageTypes.CREATE_CANCEL]: async (app, message) => {
-    return app.exec("wallet", "createCancel", message.payload);
-  },
+  [MessageTypes.CREATE_CANCEL]: buildForShown("createCancel"),
 
-  [MessageTypes.CREATE_TX]: async (app, message) => {
-    return app.exec("wallet", "createTx", message.payload);
-  },
+  [MessageTypes.CREATE_TX]: buildForShown("createTx"),
 
-  [MessageTypes.CREATE_SEND]: async (app, message) => {
-    return app.exec("wallet", "createSend", message.payload);
-  },
+  [MessageTypes.CREATE_SEND]: buildForShown("createSend"),
 
   [MessageTypes.USE_LEDGER_PROXY]: async (app, message) => {
     return whileSubmitting(app, () =>
-      app.exec("wallet", "useLedgerProxy", {hash: message.payload?.hash})
+      app.exec("wallet", "forWallet", shownWallet(message), "useLedgerProxy", {
+        hash: message.payload?.hash,
+      })
     );
   },
 

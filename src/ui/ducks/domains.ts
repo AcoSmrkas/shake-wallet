@@ -77,35 +77,46 @@ export const resetDomains = () => async (dispatch: Dispatch) => {
   dispatch(setOffset(20));
 };
 
-export const fetchDomainName = (name: string) => async (dispatch: Dispatch) => {
+export const fetchDomainName = (name: string) => async (
+  dispatch: Dispatch,
+  getState: () => AppRootState
+) => {
+  const {currentWallet: id} = getState().wallet;
   await dispatch(setFetching(true));
   const domain: Domain = await postMessage({
     type: MessageTypes.GET_DOMAIN_NAME,
     payload: name,
   });
-  await dispatch(setDomainName(domain));
+  await dispatch(setDomainName(domain, id));
   await dispatch(setFetching(false));
 }
 
-export const fetchDomainNames = () => async (dispatch: Dispatch) => {
+export const fetchDomainNames = () => async (
+  dispatch: Dispatch,
+  getState: () => AppRootState
+) => {
+  const {currentWallet: id} = getState().wallet;
   await dispatch(setFetching(true));
   await postMessage({
     type: MessageTypes.GET_DOMAIN_NAMES,
+    payload: {id},
   });
   await dispatch(setFetching(false));
 };
 
-export const setDomainName = (domain: Domain) => {
+export const setDomainName = (domain: Domain, walletId?: string) => {
   return {
     type: ActionTypes.SET_DOMAIN_NAME,
     payload: domain,
+    meta: {walletId},
   };
 };
 
-export const setDomainNames = (domains: Domain[]) => {
+export const setDomainNames = (domains: Domain[], walletId?: string) => {
   return {
     type: ActionTypes.SET_DOMAIN_NAMES,
     payload: domains,
+    meta: {walletId},
   };
 };
 

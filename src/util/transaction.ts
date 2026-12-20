@@ -510,7 +510,9 @@ export function canRebuildTx(tx: Transaction|SignMessageRequest): boolean {
   if (ownedPlain.length > 1) return false;
 
   if (!covenants.length) {
-    return recipients.length === 1;
+    // Older versions did not record which account a queued send spends from,
+    // and the rebuilt one could take the coins of another.
+    return recipients.length === 1 && tx.account !== undefined;
   }
 
   if (covenants.length !== 1) return false;

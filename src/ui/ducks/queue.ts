@@ -29,15 +29,24 @@ const initialState: State = {
   map: {},
 };
 
-export const setTXQueue = (transactions: Transaction[]|SignMessageRequest[]) => ({
+export const setTXQueue = (
+  transactions: Transaction[]|SignMessageRequest[],
+  walletId: string
+) => ({
   type: ActionType.SET_TX_QUEUE,
   payload: transactions,
+  meta: {walletId},
 });
 
-export const fetchTXQueue = () => async (dispatch: Dispatch) => {
-  const txQueue = await postMessage({type: MessageTypes.GET_TX_QUEUE});
-  dispatch(setTXQueue(txQueue));
-};
+export const fetchTXQueue =
+  () => async (dispatch: Dispatch, getState: () => AppRootState) => {
+    const {currentWallet: id} = getState().wallet;
+    const txQueue: any = await postMessage({
+      type: MessageTypes.GET_TX_QUEUE,
+      payload: id,
+    });
+    dispatch(setTXQueue(txQueue, id));
+  };
 
 export default function queue(state = initialState, action: Action): State {
   switch (action.type) {

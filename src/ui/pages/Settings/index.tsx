@@ -23,6 +23,7 @@ import {
   fetchWallets,
   fetchWalletState,
   selectAccount,
+  useCurrentWallet,
   useWalletState,
 } from "@src/ui/ducks/wallet";
 import {setMultiAccountsEnabled, useMultiAccountsEnabled} from "@src/ui/ducks/app";
@@ -212,7 +213,7 @@ function GeneralContent(): ReactElement {
       // update UI
       dispatch(setMultiAccountsEnabled(checked));
       if (!checked) {
-        dispatch(selectAccount("default"));
+        dispatch(selectAccount(0));
       }
     },
     [dispatch]
@@ -458,6 +459,7 @@ function WalletContent(): ReactElement {
 }
 
 function SecurityContent(): ReactElement {
+  const currentWallet = useCurrentWallet();
   const [isShowingRevealModal, setShowingRevealModal] = useState(false);
   const [password, setPassword] = useState("");
   const [revealError, setRevealError] = useState("");
@@ -565,6 +567,7 @@ function SecurityContent(): ReactElement {
     try {
       const info: any = await postMessage({
         type: MessageTypes.GET_ACCOUNT_INFO,
+        payload: {id: currentWallet},
       });
       setAccountKey(info?.accountKey || "");
       setKeyError(info?.accountKey ? "" : "Account key unavailable.");
@@ -572,7 +575,7 @@ function SecurityContent(): ReactElement {
       setKeyError(e.message);
     }
     setShowingKeyModal(true);
-  }, []);
+  }, [currentWallet]);
 
   const copyAccountKey = useCallback(() => {
     if (!accountKey) return;

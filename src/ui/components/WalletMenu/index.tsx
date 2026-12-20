@@ -7,8 +7,8 @@ import {
   selectWallet,
   useWallets,
   useWalletState,
+  useAccountNames,
   selectAccount,
-  setCurrentAccount,
 } from "@src/ui/ducks/wallet";
 import {useHistory} from "react-router";
 import postMessage from "@src/util/postMessage";
@@ -25,9 +25,10 @@ export default function WalletMenu(): ReactElement {
   const history = useHistory();
   const dispatch = useDispatch();
   const {currentWallet, locked} = useWalletState();
+  const accountNames = useAccountNames();
   const multiAccountsEnabled = useMultiAccountsEnabled();
   const [addresses, setAddresses] = useState<
-    {address: string; watchOnly: boolean; accounts: string[]}[]
+    {address: string; watchOnly: boolean}[]
   >([]);
   const [currentAddress, setCurrentAddress] = useState<string>("");
   const [isOpen, setOpen] = useState(false);
@@ -51,7 +52,6 @@ export default function WalletMenu(): ReactElement {
         walletAddresses.push({
           address: response,
           watchOnly: wallet.watchOnly,
-          accounts: wallet.accounts,
         });
       }
       setAddresses(walletAddresses);
@@ -60,11 +60,10 @@ export default function WalletMenu(): ReactElement {
 
   const onSelectWallet = useCallback((id: string) => {
     dispatch(selectWallet(id));
-    dispatch(setCurrentAccount("default"));
   }, []);
 
-  const onSelectAccount = useCallback((accountName: string) => {
-    dispatch(selectAccount(accountName));
+  const onSelectAccount = useCallback((accountIndex: number) => {
+    dispatch(selectAccount(accountIndex));
   }, []);
 
   return (
@@ -123,13 +122,13 @@ export default function WalletMenu(): ReactElement {
 
                   {multiAccount && (
                     <div className="wallet-menu__menu__accounts">
-                      {address.accounts.map((account, i) => {
+                      {accountNames.map((account, i) => {
                         if (account !== "default") {
                           return (
                             <div
                               key={i}
                               className="wallet-menu__menu__accounts__row"
-                              onClick={() => onSelectAccount(account)}
+                              onClick={() => onSelectAccount(i)}
                             >
                               <div className="wallet-menu__menu__accounts__row__name">
                                 {account}

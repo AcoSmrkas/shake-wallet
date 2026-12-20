@@ -13,8 +13,6 @@ export enum ActionType {
   SET_WALLET_BALANCE = "wallet/setWalletBalance",
   SET_ACCOUNT_INFO = "wallet/setAccountInfo",
   SET_ACCOUNTS_INFO = "wallet/setAccountsInfo",
-  SET_ACCOUNT_NAMES = "wallet/setAccountNames",
-  SET_CURRENT_ACCOUNT = "wallet/setCurrentAccount",
   SET_RECEIVE_ADDRESS = "wallet/setReceiveAddress",
 }
 
@@ -26,6 +24,8 @@ type Action = {
 };
 
 type State = {
+  // Which state from the background this is, see SET_WALLET_STATE.
+  version: {run: number; seq: number};
   wallets: {
     accountDepth: number;
     encrypted: string;
@@ -42,8 +42,11 @@ type State = {
     watchOnly: boolean;
     wid: string;
   };
+  // Of the current wallet, in the order of their index.
   accountNames: string[];
   currentAccount: string;
+  // What requests name the account by, since a name can be changed and reused.
+  currentAccountIndex: number;
   locked: boolean;
   receiveAddress: string;
   rescanning: boolean;
@@ -62,6 +65,7 @@ type State = {
 };
 
 const initialState: State = {
+  version: {run: 0, seq: 0},
   wallets: [],
   walletIDs: [],
   currentWallet: "",
@@ -74,6 +78,7 @@ const initialState: State = {
   },
   accountNames: [],
   currentAccount: "default",
+  currentAccountIndex: 0,
   locked: true,
   receiveAddress: "",
   rescanning: false,
@@ -133,8 +138,7 @@ export const createWallet =
     await dispatch(fetchWalletIDs());
     await dispatch(fetchWallets());
     await dispatch(selectWallet(walletName));
-    await dispatch(fetchAccountNames(walletName));
-    await dispatch(fetchReceiveAddress(walletName, "default"));
+    await dispatch(fetchReceiveAddress(walletName, 0));
     return;
   };
 
@@ -162,20 +166,28 @@ export const fetchWalletState = () => async (dispatch: Dispatch) => {
   });
 };
 
-export const fetchWalletBalance = () => async (dispatch: Dispatch) => {
-  const balance = await postMessage({
-    type: MessageTypes.GET_WALLET_BALANCE,
-  });
-  dispatch(setWalletBalance(balance));
-};
+export const fetchWalletBalance =
+  () => async (dispatch: Dispatch, getState: () => AppRootState) => {
+    const {currentWallet: id, currentAccountIndex: account} =
+      getState().wallet;
+    const balance: any = await postMessage({
+      type: MessageTypes.GET_WALLET_BALANCE,
+      payload: {id, account},
+    });
+    dispatch(setWalletBalance(id, account, balance));
+  };
 
-export const setWalletBalance = (balance: {
-  unconfirmed: number;
-  lockedUnconfirmed: number;
-}) => {
+export const setWalletBalance = (
+  id: string,
+  account: number,
+  balance: {
+    unconfirmed: number;
+    lockedUnconfirmed: number;
+  }
+) => {
   return {
     type: ActionType.SET_WALLET_BALANCE,
-    payload: balance,
+    payload: {id, account, balance},
   };
 };
 
@@ -185,25 +197,6 @@ export const fetchWallets = () => async (dispatch: Dispatch) => {
     type: ActionType.SET_WALLETS,
     payload: wallets,
   });
-};
-
-export const fetchAccountNames =
-  (walletID: string) => async (dispatch: Dispatch) => {
-    const accountNames = await postMessage({
-      type: MessageTypes.GET_ACCOUNT_NAMES,
-      payload: walletID,
-    });
-    dispatch({
-      type: ActionType.SET_ACCOUNT_NAMES,
-      payload: accountNames,
-    });
-  };
-
-export const setAccountNames = (accountNames: string[]) => {
-  return {
-    type: ActionType.SET_ACCOUNT_NAMES,
-    payload: accountNames,
-  };
 };
 
 export const fetchAccountsInfo =
@@ -219,24 +212,20 @@ export const fetchAccountsInfo =
   };
 
 export const selectAccount =
-  (accountName: string) =>
+  (accountIndex: number) =>
   async (dispatch: ThunkDispatch<AppRootState, any, Action>) => {
     const selected = await postMessage({
       type: MessageTypes.SELECT_ACCOUNT,
-      payload: accountName,
+      payload: accountIndex,
     });
     dispatch({
       type: ActionType.SET_ACCOUNT_INFO,
       payload: selected,
     });
+    // Sends use the background's selection, so show that one. This reply may be
+    // late, with another account selected since.
+    await dispatch(fetchWalletState());
   };
-
-export const setCurrentAccount = (accountName: string) => {
-  return {
-    type: ActionType.SET_CURRENT_ACCOUNT,
-    payload: accountName,
-  };
-};
 
 export const fetchWalletIDs = () => async (dispatch: Dispatch) => {
   const walletIDs = await postMessage({type: MessageTypes.GET_WALLET_IDS});
@@ -255,41 +244,49 @@ export const selectWallet =
     });
     await dispatch(fetchWalletState());
     await dispatch(fetchAccountsInfo(id));
-    await dispatch(selectAccount("default"));
+    await dispatch(selectAccount(0));
   };
 
 export const fetchReceiveAddress =
-  (id: string, accountName: string) => async (dispatch: Dispatch) => {
-    const address = await postMessage({
+  (id: string, account: number) => async (dispatch: Dispatch) => {
+    const address: any = await postMessage({
       type: MessageTypes.GET_WALLET_RECEIVE_ADDRESS,
       payload: {
         id,
-        accountName,
+        account,
       },
     });
-    dispatch({
-      type: ActionType.SET_RECEIVE_ADDRESS,
-      payload: address,
-    });
+    dispatch(setReceiveAddress(id, account, address));
   };
 
-export const setReceiveAddress = (receiveAddress: string) => {
+export const setReceiveAddress = (
+  id: string,
+  account: number,
+  address: string
+) => {
   return {
     type: ActionType.SET_RECEIVE_ADDRESS,
-    payload: receiveAddress,
+    payload: {id, account, address},
   };
 };
 
+// Replies and pushes can arrive after another account was selected.
+const isShown = (state: State, id: string, account: number) =>
+  id === state.currentWallet && account === state.currentAccountIndex;
+
 export default function wallet(state = initialState, action: Action): State {
   switch (action.type) {
-    case ActionType.SET_WALLET_BALANCE:
+    case ActionType.SET_WALLET_BALANCE: {
+      const {id, account, balance} = action.payload;
+      if (!isShown(state, id, account)) return state;
       return {
         ...state,
         balance: {
-          unconfirmed: action.payload.unconfirmed,
-          lockedUnconfirmed: action.payload.lockedUnconfirmed,
+          unconfirmed: balance.unconfirmed,
+          lockedUnconfirmed: balance.lockedUnconfirmed,
         },
       };
+    }
     case ActionType.SET_WALLETS:
       return {
         ...state,
@@ -300,26 +297,42 @@ export default function wallet(state = initialState, action: Action): State {
         ...state,
         walletIDs: action.payload,
       };
-    case ActionType.SET_WALLET_STATE:
+    case ActionType.SET_WALLET_STATE: {
+      const {version, selectedID, selectedAccount, selectedAccountIndex} =
+        action.payload;
+      // Ignore a state older than the one shown. seq starts over when the
+      // background restarts, and run goes up.
+      const shown = state.version;
+      if (
+        version.run < shown.run ||
+        (version.run === shown.run && version.seq < shown.seq)
+      ) {
+        return state;
+      }
+      // Do not show the last account's balance and address under this one.
+      const {balance, receiveAddress} = isShown(
+        state,
+        selectedID,
+        selectedAccountIndex
+      )
+        ? state
+        : initialState;
       return {
         ...state,
-        currentWallet: action.payload.selectedID,
+        version,
+        balance,
+        receiveAddress,
+        currentWallet: selectedID,
+        currentAccount: selectedAccount,
+        currentAccountIndex: selectedAccountIndex,
+        accountNames: action.payload.accountNames,
         locked: action.payload.locked,
         tip: action.payload.tip,
         rescanning: action.payload.rescanning,
         lastSync: action.payload.lastSync || null,
         watchOnly: action.payload.watchOnly,
       };
-    case ActionType.SET_ACCOUNT_NAMES:
-      return {
-        ...state,
-        accountNames: action.payload,
-      };
-    case ActionType.SET_CURRENT_ACCOUNT:
-      return {
-        ...state,
-        currentAccount: action.payload,
-      };
+    }
     // case ActionType.SET_ACCOUNTS_INFO:
     //   return {
     //     ...state,
@@ -329,13 +342,15 @@ export default function wallet(state = initialState, action: Action): State {
       return {
         ...state,
         accountInfo: action.payload,
-        currentAccount: action.payload.name,
       };
-    case ActionType.SET_RECEIVE_ADDRESS:
+    case ActionType.SET_RECEIVE_ADDRESS: {
+      const {id, account, address} = action.payload;
+      if (!isShown(state, id, account)) return state;
       return {
         ...state,
-        receiveAddress: action.payload,
+        receiveAddress: address,
       };
+    }
     default:
       return state;
   }
@@ -393,6 +408,12 @@ export const useAccountInfo = () => {
 export const useCurrentAccount = () => {
   return useSelector((state: AppRootState) => {
     return state.wallet.currentAccount;
+  }, deepEqual);
+};
+
+export const useCurrentAccountIndex = () => {
+  return useSelector((state: AppRootState) => {
+    return state.wallet.currentAccountIndex;
   }, deepEqual);
 };
 

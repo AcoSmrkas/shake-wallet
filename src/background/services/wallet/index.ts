@@ -12,8 +12,6 @@ import {
   ActionType as WalletActionType,
   setWalletBalance,
   setReceiveAddress,
-  setCurrentAccount,
-  setAccountNames,
 } from "@src/ui/ducks/wallet";
 import {ActionType as AppActionType} from "@src/ui/ducks/app";
 import {
@@ -23,15 +21,14 @@ import {
   ledgerConnectErr,
 } from "@src/ui/ducks/ledger";
 import {
-  ActionType,
   setTransactions,
   SIGN_MESSAGE_METHOD,
   SIGN_MESSAGE_WITH_NAME_METHOD,
   SignMessageRequest,
   Transaction,
 } from "@src/ui/ducks/transactions";
-import {ActionTypes, setDomainNames} from "@src/ui/ducks/domains";
-import {ActionType as QueueActionType, setTXQueue} from "@src/ui/ducks/queue";
+import {setDomainNames} from "@src/ui/ducks/domains";
+import {setTXQueue} from "@src/ui/ducks/queue";
 import {toDollaryDoos} from "@src/util/number";
 import BlindBid from "@src/background/services/wallet/blind-bid";
 import BidReveal from "@src/background/services/wallet/bid-reveal";
@@ -62,6 +59,13 @@ const bdb = require("bdb");
 const DB = require("bdb/lib/db");
 const layout = require("hsd/lib/wallet/layout").txdb;
 const {Resource} = require("hsd/lib/dns/resource");
+
+type FundingOptions = {
+  account: string | number;
+  rate?: number;
+  // Coins that may be used besides the account's own.
+  coins?: any[];
+};
 
 type ResourceOpts = {
   // Records as hsd JSON, as dApps send them.
@@ -104,7 +108,9 @@ declare interface WalletService {
   transactions?: any[] | null;
   domains?: any[] | null;
   selectedID: string;
-  selectedAccount: string;
+  // The account is told apart by its index. Its name can be changed, and then
+  // given to another account, so it is not kept here: getState reads it.
+  selectedAccountIndex: number;
   locked: boolean;
   rescanning: boolean;
   watchOnly: boolean;
@@ -115,6 +121,10 @@ declare interface WalletService {
   _skippedByWallet: Map<string, string[]>;
   _syncStatus: {walletId: string; failed: boolean; skipped: number} | null;
   _selectionGen: number;
+  // Counts renamed and new accounts, see getState.
+  _accountChanges: number;
+  _run: number;
+  _stateSeq: number;
   _reconciledNames: Set<string>;
   forceStopRescan: boolean;
   nodeService: any;
@@ -137,7 +147,7 @@ class WalletService extends GenericService {
   constructor() {
     super();
     this.selectedID = "";
-    this.selectedAccount = "default";
+    this.selectedAccountIndex = 0;
     this.locked = true;
     this.rescanning = false;
     this.watchOnly = false;
@@ -149,9 +159,38 @@ class WalletService extends GenericService {
     this._skippedByWallet = new Map();
     this._syncStatus = null;
     this._selectionGen = 0;
+    this._accountChanges = 0;
+    this._run = 0;
+    this._stateSeq = 0;
     this._reconciledNames = new Set();
     this.nodeService = nodeService;
   }
+
+  // Every popup request that acts on the selected wallet comes through here with
+  // the wallet the popup showed. Another one can be selected by now, from a
+  // second popup or because the background restarted. Nothing is done then, and
+  // the popup is sent the current state.
+  //
+  // The method starts in the same step as the check, so what it reads of the
+  // selection before its first await belongs to that wallet.
+  forWallet = async (id: string, method: string, ...args: any[]) => {
+    if (!id || id !== this.selectedID) {
+      this.pushState();
+      throw new Error("wallet changed.");
+    }
+
+    // @ts-ignore
+    return this[method](...args);
+  };
+
+  // Builds a TX for the popup. It is dropped if the wallet changed meanwhile,
+  // and names its wallet, so that it cannot be queued in another one.
+  buildForWallet = async (id: string, method: string, ...args: any[]) => {
+    const gen = this._selectionGen;
+    const tx = await this.forWallet(id, method, ...args);
+    if (this._selectionGen !== gen) throw new Error("wallet changed.");
+    return tx && {...tx, walletId: id};
+  };
 
   lockWallet = async () => {
     this.passphrase = undefined;
@@ -223,14 +262,21 @@ class WalletService extends GenericService {
   // createWallet passes useBackoff false: the password was just chosen, not
   // guessed, and a lockout must not fail a wallet that was already created.
   _unlockWith = async (password: string, useBackoff: boolean) => {
-    const wallet = await this.wdb.get(this.selectedID);
+    const walletId = this.selectedID;
+    const gen = this._selectionGen;
+    const wallet = await this.wdb.get(walletId);
     if (!wallet) throw new Error("No wallet selected.");
     const check = () => wallet.unlock(password, ONE_MINUTE);
     await (useBackoff ? this._withPasswordBackoff(check) : check());
+    // The password opened this wallet, not one selected meanwhile.
+    if (this._selectionGen !== gen) {
+      await wallet.lock();
+      throw new Error("wallet changed.");
+    }
     this.passphrase = password;
     this.locked = false;
     await wallet.lock();
-    this.emit("unlocked", this.selectedID);
+    this.emit("unlocked", walletId);
     this.checkForRescan().catch((e) =>
       console.error("checkForRescan failed:", e)
     );
@@ -248,6 +294,16 @@ class WalletService extends GenericService {
     } catch (e) {
       // Leave the placeholder; nothing in the popup reads the wallet tip.
     }
+    // Read again if an account was renamed or added, or another wallet was
+    // selected, meanwhile. No await after this, so all of the state agrees.
+    let walletId: string;
+    let changes: number;
+    let accountNames: string[];
+    do {
+      walletId = this.selectedID;
+      changes = this._accountChanges;
+      accountNames = walletId ? await this.getAccountNames(walletId) : [];
+    } while (walletId !== this.selectedID || changes !== this._accountChanges);
     // The outcome of the last finished sync, for the header's status color.
     // Keyed by wallet so a switch does not show another wallet's result.
     const sync =
@@ -255,7 +311,14 @@ class WalletService extends GenericService {
         ? this._syncStatus
         : null;
     return {
+      // So the popup can tell which of two states is newer.
+      version: {run: this._run, seq: ++this._stateSeq},
+      // Changes with every wallet switch, so a switch away and back shows too.
+      selection: this._selectionGen,
       selectedID: this.selectedID,
+      selectedAccountIndex: this.selectedAccountIndex,
+      selectedAccount: accountNames[this.selectedAccountIndex] || "default",
+      accountNames,
       locked: this.locked,
       tip,
       rescanning: this.rescanning,
@@ -306,7 +369,6 @@ class WalletService extends GenericService {
 
   selectWallet = async (id: string) => {
     const walletIDs = await this.getWalletIDs();
-    const accountNames = await this.getAccountNames(id);
     // depth -1 means "whatever hsd considers current" (receiveDepth - 1).
     // This used to pass depth: 0, which pins the answer to receive index 0 —
     // a different address from the one the popup shows via fetchReceiveAddress,
@@ -316,7 +378,7 @@ class WalletService extends GenericService {
     // purpose, for a stable per-wallet avatar, and keeps it in local state.
     const walletOptions = {
       id: id,
-      accountName: "default",
+      account: 0,
       depth: -1,
     };
 
@@ -327,29 +389,28 @@ class WalletService extends GenericService {
     if (this.selectedID !== id) {
       const wallet = await this.wdb.get(id);
       await wallet.lock();
-      this.emit("locked");
-      this.selectedAccount = "default";
+      // No await until all of it is set, so nothing can see the new wallet with
+      // the old one's account, password or lists, or the other way around.
+      this._setSelectedID(id);
+      this.selectedAccountIndex = 0;
       this.transactions = null;
       this.domains = null;
       this.locked = true;
       this.passphrase = undefined;
+      this.emit("locked");
       await this.pushState();
-      await pushMessage(setTransactions([]));
-      await pushMessage(setDomainNames([]));
-      await pushMessage(setTXQueue([]));
-      await pushMessage(setAccountNames(accountNames));
+      await pushMessage(setTransactions([], id));
+      await pushMessage(setDomainNames([], id));
+      await pushMessage(setTXQueue([], id));
       try {
-        await pushMessage(setWalletBalance(await this.getWalletBalance()));
+        await this._pushBalance(id, 0);
       } catch (e) {
         console.error(e);
       }
     }
 
-    await pushMessage(
-      setReceiveAddress(await this.getWalletReceiveAddress(walletOptions))
-    );
-
-    this._setSelectedID(id);
+    const address = await this.getWalletReceiveAddress(walletOptions);
+    await pushMessage(setReceiveAddress(id, 0, address));
   };
 
   // Every change of selection bumps _selectionGen. A scan derives each
@@ -516,12 +577,18 @@ class WalletService extends GenericService {
     }
 
     // Drop the extension's cached per-wallet data.
-    this.transactions = null;
-    this.domains = null;
     await del(this.store, `latest_block_${walletName}`);
     await del(this.store, `tx_queue_${walletName}`);
     await del(this.store, `sync_skipped_${walletName}`);
     this._skippedByWallet.delete(walletName);
+
+    // Another wallet was selected while this one was being removed.
+    if (this.selectedID !== walletName) {
+      return {removed: walletName, selectedID: this.selectedID};
+    }
+
+    this.transactions = null;
+    this.domains = null;
 
     // Select another wallet if one remains, otherwise clear the selection so
     // the app returns to onboarding.
@@ -548,7 +615,7 @@ class WalletService extends GenericService {
     for (const wid of wallets) {
       const info = await this.wdb.get(wid);
       const accounts = await this.getAccountNames(wid);
-      const addresses = await this.genAddresses(0, info.accountDepth, 'receive');
+      const addresses = await this.genAddresses(0, info.accountDepth, 'receive', wid);
       const {
         accountDepth,
         master: {encrypted},
@@ -560,6 +627,7 @@ class WalletService extends GenericService {
     return walletsInfo;
   };
 
+  // In the order of their index.
   getAccountNames = async (walletID?: string) => {
     const wallet = await this.wdb.get(walletID || this.selectedID);
     if (wallet) {
@@ -571,14 +639,13 @@ class WalletService extends GenericService {
     }
   };
 
-  getAccountsInfo = async (walletID?: string) => {
-    const wallet = await this.wdb.get(walletID || "primary");
+  getAccountsInfo = async (walletID = "primary") => {
+    const wallet = await this.wdb.get(walletID);
     if (wallet) {
-    const walletAccounts = await wallet.getAccounts();
     const accounts = [];
 
-    for (const accountName of walletAccounts) {
-      const account = await this.getAccountInfo(accountName);
+    for (let i = 0; i < wallet.accountDepth; i++) {
+      const account = await this.getAccountInfo(i, walletID);
       const {accountIndex, name, type, watchOnly, wid} = account;
       accounts.push({accountIndex, name, type, watchOnly, wid});
     }
@@ -589,13 +656,15 @@ class WalletService extends GenericService {
   }
   };
 
-  getAccountInfo = async (accountName?: string, id?: string) => {
+  getAccountInfo = async (accountIndex = 0, id?: string) => {
     const walletId = id || this.selectedID;
     const wallet = await this.wdb.get(walletId);
     if (!wallet) return null;
 
-    const account = await wallet.getAccount(accountName || "default");
-    const balance = await wallet.getBalance(account.accountIndex);
+    const account = await wallet.getAccount(accountIndex);
+    if (!account) return null;
+
+    const balance = await wallet.getBalance(accountIndex);
     return {
       wid: walletId,
       ...account.getJSON(balance),
@@ -604,69 +673,56 @@ class WalletService extends GenericService {
 
   // Returns the account extended public key (xpub). Backs the GET_ACCOUNT_KEY
   // controller, which previously referenced this method before it existed.
-  getAccountKey = async (accountName?: string, id?: string): Promise<string | null> => {
-    const account = await this.getAccountInfo(accountName, id);
+  getAccountKey = async (accountIndex?: number, id?: string): Promise<string | null> => {
+    const account = await this.getAccountInfo(accountIndex, id);
     return account ? account.accountKey : null;
   };
 
-  renameAccount = async (currentName: string, rename: string) => {
-    const wallet = await this.wdb.get(this.selectedID);
+  renameAccount = async (accountIndex: number, rename: string) => {
+    const walletId = this.selectedID;
+    const wallet = await this.wdb.get(walletId);
 
-    if (rename === currentName) {
-      return;
-    }
-
-    try {
-      await wallet.renameAccount(currentName, rename);
-    } catch (e) {
-      console.error(e);
-    }
-
-    await this.selectAccount(rename);
-    await pushMessage(setCurrentAccount(rename));
+    await wallet.renameAccount(accountIndex, rename);
+    this._accountChanges++;
+    await this.pushState();
   };
 
-  selectAccount = async (accountName: string) => {
-    const accountNames = await this.getAccountNames();
-    const account = await this.getAccountInfo(accountName);
+  selectAccount = async (accountIndex: number) => {
+    const walletId = this.selectedID;
+    const account = await this.getAccountInfo(accountIndex, walletId);
 
     if (!account) {
-      throw new Error(`Cannot find account - ${accountName}`);
+      throw new Error(`Cannot find account - ${accountIndex}`);
     }
 
-    const {accountIndex, name, type, watchOnly, wid} = account;
+    const {name, type, watchOnly, wid} = account;
     const walletOptions = {
-      id: this.selectedID,
-      accountName,
+      id: walletId,
+      account: accountIndex,
       depth: -1,
     };
 
-    if (!accountNames.includes(accountName)) {
-      throw new Error(`Cannot find account - ${accountName}`);
-    }
+    if (this.selectedID !== walletId) throw new Error("wallet changed.");
 
-    if (this.selectedAccount !== accountName) {
-      this.selectedAccount = accountName;
+    if (this.selectedAccountIndex !== accountIndex) {
+      this.selectedAccountIndex = accountIndex;
       this.transactions = null;
       this.domains = null;
       await this.pushState();
-      await pushMessage(setTransactions([]));
-      await pushMessage(setDomainNames([]));
-      await pushMessage(setTXQueue([]));
+      await pushMessage(setTransactions([], walletId));
+      await pushMessage(setDomainNames([], walletId));
+      await pushMessage(setTXQueue([], walletId));
 
       try {
-        await pushMessage(
-          setWalletBalance(
-            await this.getWalletBalance(this.selectedID, accountName)
-          )
-        );
+        await this._pushBalance(walletOptions.id, accountIndex);
       } catch (e) {
         console.error(e);
       }
     }
 
+    const address = await this.getWalletReceiveAddress(walletOptions);
     await pushMessage(
-      setReceiveAddress(await this.getWalletReceiveAddress(walletOptions))
+      setReceiveAddress(walletOptions.id, accountIndex, address)
     );
 
     return {
@@ -679,12 +735,12 @@ class WalletService extends GenericService {
   };
 
   getWalletReceiveAddress = async (
-    options: {id?: string; accountName?: string; depth: number} = {
+    options: {id?: string; account?: number; depth: number} = {
       depth: -1,
     }
   ) => {
     const wallet = await this.wdb.get(options.id || this.selectedID);
-    const account = await wallet.getAccount(options.accountName || "default");
+    const account = await wallet.getAccount(options.account || 0);
     return account
       .deriveReceive(
         options.depth > -1 ? options.depth : account.receiveDepth - 1
@@ -693,11 +749,75 @@ class WalletService extends GenericService {
       .toString(this.network);
   };
 
-  getWalletBalance = async (id?: string, accountName?: string) => {
+  _pushBalance = async (id: string, account: number) => {
+    const balance = await this.getWalletBalance(id, account);
+    await pushMessage(setWalletBalance(id, account, balance));
+  };
+
+  getWalletBalance = async (id?: string, account?: number) => {
     const walletId = id || this.selectedID;
     const wallet = await this.wdb.get(walletId);
-    const balance = await wallet.getBalance(accountName || "default");
+    const balance = await wallet.getBalance(
+      account ?? this.selectedAccountIndex
+    );
     return wallet.getJSON(false, balance).balance;
+  };
+
+  // The default account's balance for dApps. Coinbase that has not matured is
+  // left out of the totals, and spendable is what a new TX can use right now.
+  getDappBalance = async () => {
+    const walletId = this.selectedID;
+    const wallet = await this.wdb.get(walletId);
+    let coins;
+    let balance;
+
+    // Read under the lock, so a TX added or removed in between cannot leave
+    // the coins and the totals disagreeing. Nothing in here may take a wdb
+    // lock (wdb.get does): removeWallet holds those and waits for this one.
+    const unlock = await wallet.writeLock.lock();
+    try {
+      coins = await wallet.getCoins("default");
+      balance = await wallet.getBalance("default");
+      // Resetting the wallet ignores the lock. If that happened in between, the
+      // totals are empty and the coins are gone too.
+      if (balance.tx === 0) coins = [];
+    } finally {
+      unlock();
+    }
+
+    // Only coinbase depends on the height. Use the node's, as funding does, or
+    // the last synced one if the node does not answer.
+    let height = 0;
+    if (coins.some((coin: any) => coin.coinbase)) {
+      try {
+        height = (await this.exec("node", "getLatestBlock")).height;
+      } catch (e) {
+        const synced = await get(this.store, `latest_block_${walletId}`);
+        height = synced ? synced.height : 0;
+      }
+    }
+
+    const totals = wallet.getJSON(false, balance).balance;
+    let {confirmed, unconfirmed} = totals;
+    let spendable = 0;
+
+    for (const coin of coins) {
+      // Already counted in the locked totals.
+      if (coin.covenant.isNonspendable()) continue;
+
+      if (
+        coin.coinbase &&
+        (coin.height === -1 ||
+          height + 1 < coin.height + this.network.coinbaseMaturity)
+      ) {
+        unconfirmed -= coin.value;
+        if (coin.height !== -1) confirmed -= coin.value;
+      } else if (!wallet.txdb.isLocked(coin)) {
+        spendable += coin.value;
+      }
+    }
+
+    return {...totals, confirmed, unconfirmed, spendable};
   };
 
   getPendingTransactions = async (id: string, shouldBroadcast = true) => {
@@ -713,8 +833,6 @@ class WalletService extends GenericService {
     }
 
     const sorted = common.sortDeps(txs);
-
-    await this._addPrevoutCoinToPending(txs);
 
     if (shouldBroadcast) {
       for (const tx of sorted) {
@@ -768,11 +886,9 @@ class WalletService extends GenericService {
     const walletId = id || this.selectedID;
     const wallet = await this.wdb.get(walletId);
 
-    if (this.transactions?.length) {
-      await pushMessage({
-        type: ActionType.SET_TRANSACTIONS,
-        payload: this.transactions,
-      });
+    // The cached list is the selected wallet's.
+    if (walletId === this.selectedID && this.transactions?.length) {
+      await pushMessage(setTransactions(this.transactions, walletId));
     }
 
     const latestBlock = await this.exec("node", "getLatestBlock");
@@ -829,26 +945,22 @@ class WalletService extends GenericService {
       transactions.push(json);
     }
 
-    this.transactions = transactions;
-    this._txsSignature = signature;
+    if (walletId === this.selectedID) {
+      this.transactions = transactions;
+      this._txsSignature = signature;
+    }
     this.pushShakeMessage("");
-    return this.transactions;
+    return transactions;
   };
 
-  getPublicKey = async (address: string) => {
-    const walletId = this.selectedID;
-    const wallet = await this.wdb.get(walletId);
-    return wallet.getKey(address);
-  };
-
-  getCoin = async (hash: string, index: number) => {
-    const walletId = this.selectedID;
+  getCoin = async (hash: string, index: number, id?: string) => {
+    const walletId = id || this.selectedID;
     const wallet = await this.wdb.get(walletId);
     return wallet.getCoin(Buffer.from(hash, "hex"), index);
   };
 
-  getDomainName = async (name: string) => {
-    const walletId = this.selectedID;
+  getDomainName = async (name: string, id?: string) => {
+    const walletId = id || this.selectedID;
     const wallet = await this.wdb.get(walletId);
     const res = await this.exec("node", "getNameInfo", name);
 
@@ -978,11 +1090,8 @@ class WalletService extends GenericService {
     const walletId = id || this.selectedID;
     const wallet = await this.wdb.get(walletId);
 
-    if (this.domains?.length) {
-      await pushMessage({
-        type: ActionTypes.SET_DOMAIN_NAMES,
-        payload: this.domains,
-      });
+    if (walletId === this.selectedID && this.domains?.length) {
+      await pushMessage(setDomainNames(this.domains as any, walletId));
     }
 
     let domains = await wallet.getNames();
@@ -997,7 +1106,7 @@ class WalletService extends GenericService {
       return 0;
     });
 
-    const result = [];
+    const result: any[] = [];
 
     // hsd only updates namestate on confirmation, so a broadcast-but-unmined
     // covenant leaves the name looking untouched. Track the pending covenant
@@ -1090,18 +1199,15 @@ class WalletService extends GenericService {
       });
     }
 
-    this.domains = result;
+    if (walletId === this.selectedID) this.domains = result;
 
-    await pushMessage({
-      type: ActionTypes.SET_DOMAIN_NAMES,
-      payload: this.domains,
-    });
+    await pushMessage(setDomainNames(result, walletId));
 
-    return this.domains;
+    return result;
   };
 
-  getBidsByName = async (name: string) => {
-    const walletId = this.selectedID;
+  getBidsByName = async (name: string, id?: string) => {
+    const walletId = id || this.selectedID;
     const wallet = await this.wdb.get(walletId);
 
     if (!name) throw new Error("name must not be empty");
@@ -1143,10 +1249,7 @@ class WalletService extends GenericService {
     return bids;
   };
 
-  addNameState = async (name: string) => {
-    const walletId = this.selectedID;
-    const wallet = await this.wdb.get(walletId);
-
+  addNameState = async (wallet: any, name: string) => {
     // Remember name -> hash from the name we were given, so the confirm
     // screen does not depend on the node answering getnamebyhash.
     if (typeof name === "string" && rules.verifyName(name)) {
@@ -1239,22 +1342,128 @@ class WalletService extends GenericService {
   };
 
   createWalletAccount = async (accountName: string) => {
-    const wallet = await this.wdb.get(this.selectedID);
+    const {selectedID: walletId, passphrase} = this;
+    const wallet = await this.wdb.get(walletId);
     const options = {
       name: accountName,
       type: "pubkeyhash",
-      passphrase: this.passphrase,
+      passphrase,
     };
 
     if (!wallet) return null;
 
-    const result = await wallet.createAccount(options, this.passphrase);
+    const result = await wallet.createAccount(options, passphrase);
+    this._accountChanges++;
+    await this.pushState();
     const balance = await wallet.getBalance(result.accountIndex);
 
     return {
-      wid: this.selectedID,
+      wid: walletId,
       ...result.getJSON(balance),
     };
+  };
+
+  // Builds a TX with coins from one account, which also gets the change. With
+  // no account, hsd takes coins from every account in the wallet.
+  //
+  // Near hsd's fee cap, dust change is added on top of the fee and hsd refuses
+  // the TX. In that case build runs once more with 300 of the fee left out, so
+  // the change is a real output. It has to start from an unfunded MTX: inputs
+  // that are already set count as preferred ones.
+  _withFunding = async (
+    funding: FundingOptions,
+    build: (options: any) => Promise<any>
+  ) => {
+    const options = {...funding, rate: funding.rate || undefined};
+
+    try {
+      return await build(options);
+    } catch (e: any) {
+      if (e.message !== "TX exceeds MAX_FEE.") throw e;
+
+      const hardFee = MTX.Selector.MAX_FEE - 300;
+      const mtx = await build({...options, hardFee});
+      // The size once signed, with a 101 byte witness (signature and key) on
+      // every input. Close to the size limit the fee is too little for nodes to
+      // relay, and the wallet would keep the coins of a TX that never confirms.
+      const size = Math.ceil(mtx.getBaseSize() + (101 * mtx.inputs.length) / 4);
+      if (mtx.getFee() < policy.getMinFee(size, policy.MIN_RELAY)) throw e;
+      return mtx;
+    }
+  };
+
+  // Returns a funded copy of mtx.
+  _fill = async (wallet: any, mtx: any, funding: FundingOptions) =>
+    this._withFunding(funding, async (options) => {
+      const funded = mtx.clone();
+      await wallet.fill(funded, options);
+      return funded;
+    });
+
+  // A missed reveal loses the bid, so if the default account cannot pay for it,
+  // the others add what is missing, one account at a time. The last one added
+  // gets the change.
+  _fillReveal = async (
+    wallet: any,
+    mtx: any,
+    rate?: number
+  ): Promise<any> => {
+    const coins: any[] = [];
+    let account = 0;
+    let funded: any;
+
+    while (!funded) {
+      try {
+        funded = await this._fill(wallet, mtx, {account, rate, coins});
+      } catch (e: any) {
+        const isLast = account + 1 === wallet.accountDepth;
+        if (e.type !== "FundingError" || isLast) throw e;
+        const unused = await wallet.getCoins(account);
+        coins.push(...wallet.txdb.filterLocked(unused));
+        account += 1;
+      }
+    }
+
+    // Change above what that account put in belongs to the ones before it, so
+    // their coins were enough after all. hsd can miss that when an account has
+    // many small coins. Leave the last account's coins out again.
+    const change = funded.outputs[funded.changeIndex];
+    for (; change && account > 0; account--) {
+      const others = [];
+      let own = 0;
+      for (const input of funded.inputs) {
+        const coin = funded.view.getOutputFor(input);
+        const path = await wallet.getPath(coin.address);
+        if (path.account === account) own += coin.value;
+        else others.push(input);
+      }
+      if (change.value <= own) break;
+      funded.inputs = others;
+      change.value -= own;
+      change.address = await wallet.changeAddress(account - 1);
+    }
+
+    // As hsd does, leave change that is too small for an output to the fee.
+    if (change && change.isDust(policy.MIN_RELAY)) {
+      funded.outputs.splice(funded.changeIndex, 1);
+      funded.changeIndex = -1;
+    }
+
+    // That passes hsd's cap only if a coin arrived while this ran. Start again,
+    // now that the first account can pay with it.
+    if (funded.getFee() > MTX.Selector.MAX_FEE) {
+      return this._fillReveal(wallet, mtx, rate);
+    }
+
+    return funded;
+  };
+
+  // The account holding a name pays for the name's transactions.
+  _getNameAccount = async (wallet: any, name: string): Promise<number> => {
+    const ns = await wallet.getNameState(rules.hashName(name));
+    const coin = ns && (await wallet.getCoin(ns.owner.hash, ns.owner.index));
+    const path = coin && (await wallet.getPath(coin.address));
+    return path ? path.account : 0;
   };
 
   createReveal = async (opts: {name: string; rate?: number}) => {
@@ -1390,8 +1599,8 @@ class WalletService extends GenericService {
       throw new Error("No bids to reveal.");
     }
 
-    await wallet.fill(mtx, rate && {rate});
-    const createdTx = await wallet.finalize(mtx);
+    const funded = await this._fillReveal(wallet, mtx, rate);
+    const createdTx = await wallet.finalize(funded);
     return createdTx.toJSON();
   };
 
@@ -1400,7 +1609,7 @@ class WalletService extends GenericService {
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
     const latestBlockNow = await this.exec("node", "getLatestBlock");
-    await this.addNameState(name);
+    await this.addNameState(wallet, name);
     this.wdb.height = latestBlockNow.height;
 
     if (!rules.verifyName(name)) {
@@ -1493,17 +1702,16 @@ class WalletService extends GenericService {
       throw new Error("No reveals to redeem.");
     }
 
-    await wallet.fill(mtx, rate && {rate});
-    const createdTx = await wallet.finalize(mtx);
+    const funded = await this._fill(wallet, mtx, {account: "default", rate});
+    const createdTx = await wallet.finalize(funded);
     return createdTx.toJSON();
   };
 
   createRegister = async (opts: ResourceOpts & {
     name: string;
     rate?: number;
-  }) => {
+  }, walletId = this.selectedID) => {
     const {name, rate} = opts;
-    const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
     const raw = resourceBytes(opts);
 
@@ -1566,8 +1774,9 @@ class WalletService extends GenericService {
     mtx.addOutpoint(ns.owner);
     mtx.outputs.push(output);
 
-    await wallet.fill(mtx, rate && {rate: rate});
-    const createdTx = await wallet.finalize(mtx);
+    const account = await this._getNameAccount(wallet, name);
+    const funded = await this._fill(wallet, mtx, {account, rate});
+    const createdTx = await wallet.finalize(funded);
     return createdTx.toJSON();
   };
 
@@ -1585,7 +1794,7 @@ class WalletService extends GenericService {
     const latestBlockNow = await this.exec("node", "getLatestBlock");
     this.wdb.height = latestBlockNow.height;
 
-    await this.addNameState(name);
+    await this.addNameState(wallet, name);
 
     const raw = resourceBytes(opts);
 
@@ -1617,7 +1826,7 @@ class WalletService extends GenericService {
       throw new Error(`Account does not own: "${name}".`);
 
     if (coin.covenant.isReveal() || coin.covenant.isClaim())
-      return this.createRegister(opts);
+      return this.createRegister(opts, walletId);
 
     if (ns.isExpired(height, network)) throw new Error("Name has expired!");
 
@@ -1650,8 +1859,8 @@ class WalletService extends GenericService {
     mtx.addOutpoint(ns.owner);
     mtx.outputs.push(output);
 
-    await wallet.fill(mtx, rate && {rate: rate});
-    const createdTx = await wallet.finalize(mtx);
+    const funded = await this._fill(wallet, mtx, {account: "default", rate});
+    const createdTx = await wallet.finalize(funded);
     return createdTx.toJSON();
   };
 
@@ -1701,8 +1910,8 @@ class WalletService extends GenericService {
     if (await wallet.txdb.isDoubleOpen(mtx))
       throw new Error(`Already sent an open for: ${name}.`);
 
-    await wallet.fill(mtx, rate && {rate: rate});
-    const createdTx = await wallet.finalize(mtx);
+    const funded = await this._fill(wallet, mtx, {account: "default", rate});
+    const createdTx = await wallet.finalize(funded);
     return createdTx.toJSON();
   };
 
@@ -1717,15 +1926,18 @@ class WalletService extends GenericService {
     const latestBlockNow = await this.exec("node", "getLatestBlock");
     this.wdb.height = latestBlockNow.height;
 
-    await this.addNameState(opts.name);
+    await this.addNameState(wallet, opts.name);
 
-    const createdTx = await wallet.createBid(
-      opts.name,
-      +toDollaryDoos(opts.amount),
-      +toDollaryDoos(opts.lockup),
-      opts.feeRate && {
-        rate: opts.feeRate,
-      }
+    // Bids stay in the default account, where createReveal looks for them.
+    const createdTx = await this._withFunding(
+      {account: "default", rate: opts.feeRate},
+      (options) =>
+        wallet.createBid(
+          opts.name,
+          +toDollaryDoos(opts.amount),
+          +toDollaryDoos(opts.lockup),
+          options
+        )
     );
     return createdTx.toJSON();
   };
@@ -1741,16 +1953,16 @@ class WalletService extends GenericService {
     const latestBlockNow = await this.exec("node", "getLatestBlock");
     this.wdb.height = latestBlockNow.height;
 
-    await this.addNameState(name);
+    await this.addNameState(wallet, name);
 
     if (!rules.verifyName(name)) throw new Error("Invalid name.");
 
     const recipient = Address.fromString(address, this.network);
 
-    const createdTx = await wallet.createTransfer(
-      name,
-      recipient,
-      rate ? {rate} : undefined
+    const account = await this._getNameAccount(wallet, name);
+    const createdTx = await this._withFunding(
+      {account, rate},
+      (options) => wallet.createTransfer(name, recipient, options)
     );
     return createdTx.toJSON();
   };
@@ -1762,7 +1974,7 @@ class WalletService extends GenericService {
     const latestBlockNow = await this.exec("node", "getLatestBlock");
     this.wdb.height = latestBlockNow.height;
 
-    await this.addNameState(name);
+    await this.addNameState(wallet, name);
 
     if (!rules.verifyName(name)) throw new Error("Invalid name.");
 
@@ -1831,8 +2043,9 @@ class WalletService extends GenericService {
     mtx.addOutpoint(ns.owner);
     mtx.outputs.push(output);
 
-    await wallet.fill(mtx, rate && {rate: rate});
-    const createdTx = await wallet.finalize(mtx);
+    const account = await this._getNameAccount(wallet, name);
+    const funded = await this._fill(wallet, mtx, {account, rate});
+    const createdTx = await wallet.finalize(funded);
     return createdTx.toJSON();
   };
 
@@ -1843,7 +2056,7 @@ class WalletService extends GenericService {
     const latestBlockNow = await this.exec("node", "getLatestBlock");
     this.wdb.height = latestBlockNow.height;
 
-    await this.addNameState(name);
+    await this.addNameState(wallet, name);
 
     if (!rules.verifyName(name)) throw new Error("Invalid name.");
 
@@ -1908,8 +2121,9 @@ class WalletService extends GenericService {
     mtx.addOutpoint(ns.owner);
     mtx.outputs.push(output);
 
-    await wallet.fill(mtx, rate && {rate: rate});
-    const createdTx = await wallet.finalize(mtx);
+    const account = await this._getNameAccount(wallet, name);
+    const funded = await this._fill(wallet, mtx, {account, rate});
+    const createdTx = await wallet.finalize(funded);
     return createdTx.toJSON();
   };
 
@@ -1920,26 +2134,29 @@ class WalletService extends GenericService {
     const latestBlockNow = await this.exec("node", "getLatestBlock");
     this.wdb.height = latestBlockNow.height;
 
-    await this.addNameState(name);
+    await this.addNameState(wallet, name);
 
     if (!rules.verifyName(name)) throw new Error("Invalid name.");
 
-    const createdTx = await wallet.createCancel(
-      name,
-      rate ? {rate} : undefined
+    const account = await this._getNameAccount(wallet, name);
+    const createdTx = await this._withFunding(
+      {account, rate},
+      (options) => wallet.createCancel(name, options)
     );
     return createdTx.toJSON();
   };
 
   createTx = async (txOptions: any) => {
     const walletId = this.selectedID;
+    const {rate} = txOptions;
+    // Read before any await: the selection can change while this runs.
+    const account = txOptions.account ?? this.selectedAccountIndex;
     const wallet = await this.wdb.get(walletId);
     const latestBlockNow = await this.exec("node", "getLatestBlock");
     this.wdb.height = latestBlockNow.height;
     const mtx = MTX.fromJSON(txOptions);
-    const rate = txOptions && txOptions.rate;
-    await wallet.fill(mtx, rate ? {rate} : undefined);
-    const createdTx = await wallet.finalize(mtx);
+    const funded = await this._fill(wallet, mtx, {account, rate});
+    const createdTx = await wallet.finalize(funded);
     return createdTx.toJSON();
   };
 
@@ -1960,6 +2177,9 @@ class WalletService extends GenericService {
     // Validate inputs
     if (!receiver) throw new Error("Receiver address required");
     if (!amount || amount <= 0) throw new Error("Invalid amount");
+    // Outputs are sorted by value and the bridge only reads data outputs that
+    // come before the lock.
+    if (amount < MIN_UTXO_VALUE + 4) throw new Error("Amount too small");
     if (!data) throw new Error("Data hex required");
 
     // Validate data is valid hex
@@ -2011,16 +2231,31 @@ class WalletService extends GenericService {
       });
     }
 
-    // Fund the transaction (wallet adds inputs for fees)
+    // Fund the transaction (wallet adds inputs for fees). Only from the default
+    // account: that is the balance dApps are shown.
+    let funded;
     try {
-      await wallet.fill(mtx, rate && {rate});
+      funded = await this._fill(wallet, mtx, {account: "default", rate});
     } catch (e) {
       console.error('[Rosen Bridge] Fill error:', e);
       throw new Error(`Failed to fund transaction: ${e.message}`);
     }
 
+    // The bridge finds data outputs by value, so change must not have the value
+    // of one. Leave up to 4 dollarydoos of it to the fee, or take 4 from the fee
+    // if that would pass hsd's cap.
+    const change = funded.outputs[funded.changeIndex];
+    if (
+      change &&
+      change.value >= MIN_UTXO_VALUE &&
+      change.value < MIN_UTXO_VALUE + 4
+    ) {
+      const atCap = funded.getFee() + 4 > MTX.Selector.MAX_FEE;
+      change.value = MIN_UTXO_VALUE + (atCap ? 4 : -1);
+    }
+
     try {
-      const createdTx = await wallet.finalize(mtx);
+      const createdTx = await wallet.finalize(funded);
       return createdTx.toJSON();
     } catch (e) {
       console.error('[Rosen Bridge] Finalize error:', e);
@@ -2030,11 +2265,18 @@ class WalletService extends GenericService {
 
   createSend = async (txOptions: any) => {
     const walletId = this.selectedID;
+    const {rate} = txOptions;
+    // Read before any await: the selection can change while this runs.
+    const account = txOptions.account ?? this.selectedAccountIndex;
     const wallet = await this.wdb.get(walletId);
     const latestBlockNow = await this.exec("node", "getLatestBlock");
     this.wdb.height = latestBlockNow.height;
-    const createdTx = await wallet.createTX(txOptions);
-    return createdTx.toJSON();
+    const createdTx = await this._withFunding(
+      {account, rate},
+      (options) => wallet.createTX({...txOptions, ...options})
+    );
+    // Kept on the queue entry, so editing it spends from the same account.
+    return {...createdTx.toJSON(), account};
   };
 
   // An edit replaces a queued TX with one that has a new hash. Whoever queued
@@ -2042,7 +2284,8 @@ class WalletService extends GenericService {
   // JSON, so the replacement carries the original's hash as `queueId` and
   // removeTxFromQueue matches on either.
   updateTxFromQueue = async (opts: {oldJSON: any; txJSON: any}) => {
-    let txQueue = (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
+    const walletId = this.selectedID;
+    let txQueue = (await get(this.store, `tx_queue_${walletId}`)) || [];
     txQueue = txQueue.map((tx: any) => {
       if (tx.hash === opts.oldJSON.hash) {
         // Editing a dApp request (fee, say) changes its hash; keep the tags
@@ -2058,7 +2301,7 @@ class WalletService extends GenericService {
         return tx;
       }
     });
-    await put(this.store, `tx_queue_${this.selectedID}`, txQueue);
+    await put(this.store, `tx_queue_${walletId}`, txQueue);
     await this.updateTxQueue();
   };
 
@@ -2072,8 +2315,8 @@ class WalletService extends GenericService {
     await this.updateTxQueue();
   };
 
-  removeTxFromQueue = async (txJSON: any) => {
-    let txQueue = (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
+  removeTxFromQueue = async (txJSON: any, walletId = this.selectedID) => {
+    let txQueue = (await get(this.store, `tx_queue_${walletId}`)) || [];
     // Remove by exact hash when that entry is queued. Only when it is not
     // (the original of an edited tx) fall back to the entry that replaced it.
     const exact = txQueue.some((tx: any) => tx.hash === txJSON.hash);
@@ -2081,7 +2324,7 @@ class WalletService extends GenericService {
     txQueue = txQueue.filter((tx: any) =>
       exact ? tx.hash !== txJSON.hash : (tx.queueId || tx.hash) !== id
     );
-    await put(this.store, `tx_queue_${this.selectedID}`, txQueue);
+    await put(this.store, `tx_queue_${walletId}`, txQueue);
     await this.updateTxQueue();
   };
 
@@ -2098,12 +2341,12 @@ class WalletService extends GenericService {
 
   // The stored queue entry is the only thing submit/reject act on, so what
   // gets signed is what the confirmation screen showed.
-  _getQueuedTx = async (hash: string) => {
+  _getQueuedTx = async (hash: string, walletId: string) => {
     if (typeof hash !== "string" || !hash) {
       throw new Error("Missing transaction hash.");
     }
 
-    const txQueue = (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
+    const txQueue = (await get(this.store, `tx_queue_${walletId}`)) || [];
     const txJSON = txQueue.find((tx: any) => tx.hash === hash);
 
     if (!txJSON) {
@@ -2116,13 +2359,14 @@ class WalletService extends GenericService {
   getTxQueue = async (id?: string) => {
     const walletId = id || this.selectedID;
     const txQueue = (await get(this.store, `tx_queue_${walletId}`)) || [];
-    await this._addOutputPathToTxQueue(txQueue);
+    await this._addOutputPathToTxQueue(txQueue, walletId);
     return txQueue;
   };
 
   rejectTx = async (opts: {hash: string}) => {
-    const txJSON = await this._getQueuedTx(opts?.hash);
-    await this.removeTxFromQueue(txJSON);
+    const walletId = this.selectedID;
+    const txJSON = await this._getQueuedTx(opts?.hash, walletId);
+    await this.removeTxFromQueue(txJSON, walletId);
     this.emit("txRejected", {requestId: txJSON.requestId});
     const action = getTXAction(txJSON);
     this.exec("analytics", "track", {
@@ -2134,10 +2378,11 @@ class WalletService extends GenericService {
   };
 
   submitTx = async (opts: {hash: string}) => {
-    const walletId = this.selectedID;
+    // The password is read with the wallet it belongs to.
+    const {selectedID: walletId, passphrase} = this;
     const wallet = await this.wdb.get(walletId);
     const txJSON: (Transaction | SignMessageRequest) & {requestId?: string} =
-      await this._getQueuedTx(opts?.hash);
+      await this._getQueuedTx(opts?.hash, walletId);
     const meta = {requestId: txJSON.requestId};
     const action = getTXAction(txJSON);
 
@@ -2172,8 +2417,6 @@ class WalletService extends GenericService {
       // Reached only from the popup's Confirm button (submit_tx is refused to
       // web pages), so the cached passphrase is used after the user confirmed
       // this exact queue entry.
-      const passphrase = this.passphrase;
-
       if (this.locked || !passphrase) {
         throw new Error("Wallet is locked.");
       }
@@ -2183,7 +2426,8 @@ class WalletService extends GenericService {
           returnValue = await this.signMessageWithName(
             txJSON.data.name!,
             txJSON.data.message,
-            passphrase
+            passphrase,
+            walletId
           );
         }
 
@@ -2191,7 +2435,8 @@ class WalletService extends GenericService {
           returnValue = await this.signMessage(
             txJSON.data.address!,
             txJSON.data.message,
-            passphrase
+            passphrase,
+            walletId
           );
         }
 
@@ -2226,7 +2471,7 @@ class WalletService extends GenericService {
       }
 
       // Signed and sent; a failure to tidy the queue must not hide that.
-      await this.removeTxFromQueue(txJSON).catch((e: any) =>
+      await this.removeTxFromQueue(txJSON, walletId).catch((e: any) =>
         console.error("Failed to remove submitted tx from queue:", e)
       );
       this.emit("txAccepted", returnValue, meta);
@@ -2235,7 +2480,8 @@ class WalletService extends GenericService {
   };
 
   async _addOutputPathToTxQueue(
-    queue: Transaction[] | SignMessageRequest[]
+    queue: Transaction[] | SignMessageRequest[],
+    walletId: string
   ): Promise<Transaction[] | SignMessageRequest[]> {
     for (let i = 0; i < queue.length; i++) {
       const tx = queue[i];
@@ -2251,7 +2497,7 @@ class WalletService extends GenericService {
           outputIndex++
         ) {
           const output = tx.outputs[outputIndex];
-          output.owned = await this.hasAddress(output.address);
+          output.owned = await this.hasAddress(output.address, walletId);
         }
       }
     }
@@ -2259,40 +2505,10 @@ class WalletService extends GenericService {
     return queue;
   }
 
-  async _addPrevoutCoinToPending(pending: any[]): Promise<Transaction[]> {
-    const walletId = this.selectedID;
-    const wallet = await this.wdb.get(walletId);
-    for (let i = 0; i < pending.length; i++) {
-      const tx = pending[i];
-      for (let inputIndex = 0; inputIndex < tx.inputs.length; inputIndex++) {
-        const input = tx.inputs[inputIndex];
-        const coin = await wallet.getCoin(
-          input.prevout.hash,
-          input.prevout.index
-        );
-        input.coin = coin.getJSON(this.network);
-      }
-    }
-
-    return pending;
-  }
-
   updateTxQueue = async () => {
-    if (this.selectedID) {
-      const txQueue =
-        (await get(this.store, `tx_queue_${this.selectedID}`)) || [];
-      await this._addOutputPathToTxQueue(txQueue);
-      await pushMessage({
-        type: QueueActionType.SET_TX_QUEUE,
-        payload: txQueue || [],
-      });
-      return;
-    }
-
-    await pushMessage({
-      type: QueueActionType.SET_TX_QUEUE,
-      payload: [],
-    });
+    const walletId = this.selectedID;
+    const txQueue = walletId ? await this.getTxQueue(walletId) : [];
+    await pushMessage(setTXQueue(txQueue, walletId));
   };
 
   // hsd derives a name's state purely from the covenant txs the wallet has
@@ -2580,12 +2796,11 @@ class WalletService extends GenericService {
     return [...skipped];
   };
 
-  hasAddress = async (address: string): Promise<boolean> => {
+  hasAddress = async (address: string, walletId: string): Promise<boolean> => {
     if (!address) {
       return false;
     }
 
-    const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
 
     try {
@@ -2645,7 +2860,8 @@ class WalletService extends GenericService {
   signMessage = async (
     address: string,
     msg: string,
-    passphrase: string
+    passphrase: string,
+    walletId = this.selectedID
   ): Promise<string> => {
     if (!address || !msg) {
       throw new Error(
@@ -2653,7 +2869,6 @@ class WalletService extends GenericService {
       );
     }
 
-    const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
 
     if (!passphrase) {
@@ -2686,7 +2901,8 @@ class WalletService extends GenericService {
   signMessageWithName = async (
     name: string,
     msg: string,
-    passphrase: string
+    passphrase: string,
+    walletId = this.selectedID
   ): Promise<string> => {
     if (!name || !msg) {
       throw new Error(
@@ -2696,7 +2912,6 @@ class WalletService extends GenericService {
       throw new Error("Requires valid name per Handshake protocol rules.");
     }
 
-    const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
 
     if (!passphrase) {
@@ -2720,7 +2935,7 @@ class WalletService extends GenericService {
 
       const address = coin.address.toString(this.network);
 
-      return this.signMessage(address, msg, passphrase);
+      return this.signMessage(address, msg, passphrase, walletId);
     } finally {
       await wallet.lock();
     }
@@ -2734,10 +2949,12 @@ class WalletService extends GenericService {
     msg: string,
     password?: string
   ): Promise<string> => {
+    const walletId = this.selectedID;
+
     if (password) {
       // Check the password on its own so name lookup errors do not count as
       // failed guesses.
-      const wallet = await this.wdb.get(this.selectedID);
+      const wallet = await this.wdb.get(walletId);
       await this._withPasswordBackoff(async () => {
         try {
           await wallet.unlock(password, ONE_MINUTE);
@@ -2745,14 +2962,14 @@ class WalletService extends GenericService {
           await wallet.lock();
         }
       });
-      return this.signMessageWithName(name, msg, password);
+      return this.signMessageWithName(name, msg, password, walletId);
     }
 
     if (this.locked || !this.passphrase) {
       throw new Error("Wallet is locked. Enter your password to sign.");
     }
 
-    return this.signMessageWithName(name, msg, this.passphrase);
+    return this.signMessageWithName(name, msg, this.passphrase, walletId);
   };
 
   async shouldContinue() {
@@ -2767,9 +2984,9 @@ class WalletService extends GenericService {
   async genAddresses(
     startDepth: number,
     endDepth: number,
-    changeOrReceive: "change" | "receive"
+    changeOrReceive: "change" | "receive",
+    walletId = this.selectedID
   ): Promise<string[]> {
-    const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
     const account = await wallet.getAccount("default");
     const addresses = [];
@@ -3058,10 +3275,8 @@ class WalletService extends GenericService {
       // and short-circuits when nothing did; nulling it would force a full
       // toDetails rebuild of the entire history on every poller tick.
       try {
-        await pushMessage({
-          type: ActionType.SET_TRANSACTIONS,
-          payload: await this.getTransactions(),
-        });
+        const id = this.selectedID;
+        await pushMessage(setTransactions(await this.getTransactions(), id));
       } catch (e) {
         console.error("Failed to refresh transactions after sync:", e);
       }
@@ -3080,11 +3295,7 @@ class WalletService extends GenericService {
 
       // Update balance in Redux store when new transactions are detected
       try {
-        const balance = await this.getWalletBalance(
-          this.selectedID,
-          this.selectedAccount
-        );
-        await pushMessage(setWalletBalance(balance));
+        await this._pushBalance(this.selectedID, this.selectedAccountIndex);
       } catch (e) {
         console.error("Failed to refresh balance after sync:", e);
       }
@@ -3138,7 +3349,7 @@ class WalletService extends GenericService {
   useLedgerProxy = async (opts: {hash: string}) => {
     const walletId = this.selectedID;
     const wallet = await this.wdb.get(walletId);
-    const txJSON = await this._getQueuedTx(opts?.hash);
+    const txJSON = await this._getQueuedTx(opts?.hash, walletId);
 
     if (txJSON.method) {
       throw new Error("Ledger cannot sign messages.");
@@ -3163,7 +3374,7 @@ class WalletService extends GenericService {
       // What we do is pass metadata about the change output to Ledger,
       // and the app will verify the change address belongs to the wallet.
       const address = Address.fromString(output.address, this.network);
-      const key = await this.getPublicKey(address);
+      const key = await wallet.getKey(address);
 
       if (!key) continue;
       if (key.branch === 1) {
@@ -3236,7 +3447,7 @@ class WalletService extends GenericService {
       const ledger = new LedgerHSD({device, network: this.network});
       // Ensure the correct device is connected.
       // This assumes everything in our world is "default" account (0).
-      const {accountKey} = await this.getAccountInfo();
+      const {accountKey} = await this.getAccountInfo(0, walletId);
       const deviceKey = await ledger.getAccountXPUB(0);
       if (accountKey !== deviceKey.xpubkey(this.network))
         throw new Error(
@@ -3258,7 +3469,7 @@ class WalletService extends GenericService {
       await pushMessage(ledgerConnectHide());
 
       const json = retMtx.getJSON(this.network);
-      await this.removeTxFromQueue(txJSON).catch((e: any) =>
+      await this.removeTxFromQueue(txJSON, walletId).catch((e: any) =>
         console.error("Failed to remove submitted tx from queue:", e)
       );
       this.emit("txAccepted", json, meta);
@@ -3330,6 +3541,7 @@ class WalletService extends GenericService {
     this.wdb.on("error", (err: Error) => console.error("wdb error", err));
     await this.wdb.open();
     await this.store.open();
+    await this._countRun();
 
     if (!this.selectedID) {
       const walletIDs = await this.getWalletIDs();
@@ -3344,6 +3556,13 @@ class WalletService extends GenericService {
       console.error("checkForRescan failed:", e)
     );
     await this.initPoller();
+  }
+
+  // Numbers the workers, so the popup can tell a late state of the last one from
+  // one of this one. A stored count, because the clock can be set back.
+  async _countRun() {
+    this._run = ((await get(this.store, "worker_run")) || 0) + 1;
+    await put(this.store, "worker_run", this._run);
   }
 
   async _dropOrphanedDappRequests() {

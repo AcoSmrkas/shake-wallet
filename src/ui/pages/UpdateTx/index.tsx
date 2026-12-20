@@ -12,7 +12,6 @@ import {
   getTXTransferRecipients,
   getTXValue,
 } from "@src/util/transaction";
-import {useWalletBalance} from "@src/ui/ducks/wallet";
 import isValidAddress from "@src/util/address";
 import postMessage from "@src/util/postMessage";
 import MessageTypes from "@src/util/messageTypes";
@@ -83,7 +82,6 @@ function UpdateSend(props: Props): ReactElement {
   const [feeType, _setFeeType] = useState<'slow' | 'standard' | 'fast'>("standard");
   const [address, setAddress] = useState(getTXRecipient(pendingTx));
   const [addressInputErr, setAddressInputErr] = useState('');
-  const {spendable} = useWalletBalance();
   const [sending, setSending] = useState(false);
 
   const onChangeFeeOption = useCallback((e) => {
@@ -105,6 +103,7 @@ function UpdateSend(props: Props): ReactElement {
     const tx = await postMessage({
       type: MessageTypes.CREATE_SEND,
       payload: {
+        account: pendingTx.account,
         rate: +toDollaryDoos(fee),
         outputs: [{
           value: +toDollaryDoos(0.1),
@@ -112,8 +111,14 @@ function UpdateSend(props: Props): ReactElement {
         }],
       }
     });
+    // The account this send spends from, which may not be the selected one.
+    const balance: any = await postMessage({
+      type: MessageTypes.GET_WALLET_BALANCE,
+      payload: {id: tx.walletId, account: pendingTx.account},
+    });
+    const spendable = balance.unconfirmed - balance.lockedUnconfirmed;
     setAmount(+fromDollaryDoos(spendable - tx.fee, 6));
-  }, [address, fee, amount, spendable]);
+  }, [address, fee, amount]);
 
   const addTX = useCallback(async () => {
     setSending(true);
@@ -121,6 +126,7 @@ function UpdateSend(props: Props): ReactElement {
       const tx = await postMessage({
         type: MessageTypes.CREATE_SEND,
         payload: {
+          account: pendingTx.account,
           rate: +toDollaryDoos(fee),
           outputs: [{
             value: +toDollaryDoos(amount || 0),

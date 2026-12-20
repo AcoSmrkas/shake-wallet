@@ -39,7 +39,9 @@ export default function Login(props: Props): ReactElement {
     } catch (e: any) {
       const message = e?.message || "";
       setErrorMessage(
-        /^Too many failed attempts/.test(message) ? message : "Wrong password."
+        /^(Too many failed attempts|wallet changed)/.test(message)
+          ? message
+          : "Wrong password."
       );
     }
 

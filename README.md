@@ -49,6 +49,8 @@ const receiveAddress = await wallet.getAddress();
 const balance = await wallet.getBalance();
 ```
 
+Amounts in `balance` are in dollarydoos. Use `balance.spendable` for the most a transaction can use right now, before the network fee. `confirmed` and `unconfirmed` also count coins locked in names, and `confirmed` counts coins that a pending transaction already spent.
+
 **Send Open**
 
 Once a name is available, a sendopen transaction starts the opening phase.

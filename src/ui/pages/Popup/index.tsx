@@ -9,7 +9,7 @@ import {
   useInitialized,
   useWalletState,
   useCurrentAccount,
-  fetchAccountNames,
+  useCurrentAccountIndex,
   fetchAccountsInfo,
   fetchReceiveAddress,
 } from "@src/ui/ducks/wallet";
@@ -40,6 +40,7 @@ export default function Popup(): ReactElement {
   const dispatch = useDispatch();
   const initialized = useInitialized();
   const currentAccount = useCurrentAccount();
+  const currentAccountIndex = useCurrentAccountIndex();
   const {locked, currentWallet} = useWalletState();
   const queuedTXHashes = useTXQueue();
   const ledgerConnect = useLedgerConnect();
@@ -97,12 +98,11 @@ export default function Popup(): ReactElement {
   useEffect(() => {
     if (!locked && currentWallet && currentAccount) {
       (async () => {
-        await dispatch(fetchAccountNames(currentWallet));
         await dispatch(fetchAccountsInfo(currentWallet));
-        await dispatch(fetchReceiveAddress(currentWallet, currentAccount));
+        await dispatch(fetchReceiveAddress(currentWallet, currentAccountIndex));
       })();
     }
-  }, [currentWallet, currentAccount, locked]);
+  }, [currentWallet, currentAccount, currentAccountIndex, locked]);
 
   useEffect(() => {
     if (!locked && currentWallet) {

@@ -7,9 +7,22 @@ export type MessageAction = {
   meta?: any;
 }
 
+let shownWallet = (): string => "";
+
+// The popup's store registers itself here, so that every request says which
+// wallet was on screen. The background refuses to act on any other.
+export const setShownWallet = (getWallet: () => string) => {
+  shownWallet = getWallet;
+};
+
 export default async function postMessage(message: MessageAction) {
+  const request = {
+    ...message,
+    meta: {...message.meta, walletId: shownWallet()},
+  };
+
   return new Promise((resolve, reject) => {
-    chrome.runtime.sendMessage(message, (response) => {
+    chrome.runtime.sendMessage(request, (response) => {
       if (chrome.runtime.lastError) {
         reject(new Error(chrome.runtime.lastError.message));
         return;

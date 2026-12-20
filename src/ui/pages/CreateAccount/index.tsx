@@ -39,12 +39,12 @@ export default function ReceiveTx() {
 
     try {
       setIsLoading(true);
-      await postMessage({
+      const account: any = await postMessage({
         type: MessageTypes.CREATE_NEW_WALLET_ACCOUNT,
         payload: accountName,
       });
       await dispatch(fetchWallets());
-      await dispatch(selectAccount(accountName));
+      await dispatch(selectAccount(account.accountIndex));
       history.push("/");
     } catch (e: any) {
       setIsLoading(false);

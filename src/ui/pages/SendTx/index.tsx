@@ -14,7 +14,7 @@ import isValidAddress from "@src/util/address";
 import postMessage from "@src/util/postMessage";
 import MessageTypes from "@src/util/messageTypes";
 import {fromDollaryDoos, toDollaryDoos} from "@src/util/number";
-import {useWalletBalance} from "@src/ui/ducks/wallet";
+import {useCurrentAccountIndex, useWalletBalance} from "@src/ui/ducks/wallet";
 import "./send-tx.scss";
 
 const FEE_TYPE_TO_OPT: {[k: string]: number} = {
@@ -33,6 +33,8 @@ export default function SendTx(): ReactElement {
   const [address, setAddress] = useState("");
   const [addressInputErr, setAddressInputErr] = useState("");
   const {spendable} = useWalletBalance();
+  // Sent along, so the account shown is the one that pays.
+  const account = useCurrentAccountIndex();
   const [updating, setUpdating] = useState(false);
 
   const onChangeFeeOption = useCallback((e) => {
@@ -54,6 +56,7 @@ export default function SendTx(): ReactElement {
     const tx = await postMessage({
       type: MessageTypes.CREATE_SEND,
       payload: {
+        account,
         rate: +toDollaryDoos(fee),
         outputs: [
           {
@@ -64,7 +67,7 @@ export default function SendTx(): ReactElement {
       },
     });
     setAmount(+fromDollaryDoos(spendable - tx.fee, 6));
-  }, [address, fee, amount, spendable]);
+  }, [address, fee, amount, spendable, account]);
 
   const addTX = useCallback(async () => {
     setUpdating(true);
@@ -73,6 +76,7 @@ export default function SendTx(): ReactElement {
       const tx = await postMessage({
         type: MessageTypes.CREATE_SEND,
         payload: {
+          account,
           rate: +toDollaryDoos(fee),
           outputs: [
             {
@@ -94,7 +98,7 @@ export default function SendTx(): ReactElement {
     }
 
     setUpdating(false);
-  }, [address, fee, amount]);
+  }, [address, fee, amount, account]);
 
   return (
     <RegularView>

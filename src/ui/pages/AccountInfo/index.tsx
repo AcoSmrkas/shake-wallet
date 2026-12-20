@@ -8,6 +8,7 @@ import MessageTypes from "@src/util/messageTypes";
 import {
   fetchWallets,
   useCurrentAccount,
+  useCurrentAccountIndex,
   useReceiveAddress,
 } from "@src/ui/ducks/wallet";
 import Input from "@src/ui/components/Input";
@@ -26,6 +27,7 @@ export default function ReceiveTx() {
   const dispatch = useDispatch();
   const address = useReceiveAddress();
   const currentAccount = useCurrentAccount();
+  const account = useCurrentAccountIndex();
   const [rename, setRename] = useState(currentAccount);
   const [isLoading, setIsLoading] = useState(false);
   const [isEditable, setIsEditable] = useState(false);
@@ -62,7 +64,7 @@ export default function ReceiveTx() {
       await postMessage({
         type: MessageTypes.RENAME_ACCOUNT,
         payload: {
-          currentName: currentAccount,
+          account,
           rename,
         },
       });

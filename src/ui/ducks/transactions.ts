@@ -5,6 +5,7 @@ import {useSelector} from "react-redux";
 import {AppRootState} from "@src/ui/store/configureAppStore";
 import deepEqual from "fast-deep-equal";
 import {Dispatch} from "redux";
+import {ThunkDispatch} from "redux-thunk";
 
 export enum ActionType {
   SET_PENDING_TRANSACTIONS = "transaction/setPendingTransactions",
@@ -53,6 +54,7 @@ export type SignMessageRequest = {
     message: string
   };
   bid: undefined;
+  account?: undefined;
   height: 0;
   // Set by the background on requests that came from a web page.
   origin?: string;
@@ -74,9 +76,13 @@ export type Transaction = {
   tx: string;
   bid?: number;
   blind?: number;
+  // The index of the account a queued send spends from.
+  account?: number;
   // Set by the background on requests that came from a web page.
   origin?: string;
   requestId?: string;
+  // The wallet a TX was built for, until it is queued.
+  walletId?: string;
 };
 
 export type TxInput = {
@@ -99,35 +105,46 @@ export type TxOutput = {
 };
 
 export const fetchTransactions =
-  () => async (dispatch: Dispatch, getState: () => AppRootState) => {
+  () =>
+  async (
+    dispatch: ThunkDispatch<AppRootState, any, Action>,
+    getState: () => AppRootState
+  ): Promise<void> => {
     const state = getState();
     const {fetching} = state.transactions;
+    const {currentWallet: id} = state.wallet;
 
     if (fetching) return;
 
     dispatch(setFetching(true));
 
-    const resp = await postMessage({
+    const resp: any = await postMessage({
       type: MessageTypes.GET_TRANSACTIONS,
+      payload: {id},
     });
 
-    dispatch({
-      type: ActionType.SET_TRANSACTIONS,
-      payload: resp,
-    });
-
+    dispatch(setTransactions(resp, id));
     dispatch(setFetching(false));
+
+    // The wallet selected meanwhile was turned away above.
+    if (getState().wallet.currentWallet !== id) {
+      await dispatch(fetchTransactions());
+    }
   };
 
-export const fetchPendingTransactions = () => async (dispatch: Dispatch) => {
-  const pendingTXs = await postMessage({
-    type: MessageTypes.GET_PENDING_TRANSACTIONS,
-  });
-  dispatch({
-    type: ActionType.SET_PENDING_TRANSACTIONS,
-    payload: pendingTXs,
-  });
-};
+export const fetchPendingTransactions =
+  () => async (dispatch: Dispatch, getState: () => AppRootState) => {
+    const {currentWallet: id} = getState().wallet;
+    const pendingTXs = await postMessage({
+      type: MessageTypes.GET_PENDING_TRANSACTIONS,
+      payload: {id},
+    });
+    dispatch({
+      type: ActionType.SET_PENDING_TRANSACTIONS,
+      payload: pendingTXs,
+      meta: {walletId: id},
+    });
+  };
 
 export const setFetching = (fetching: boolean) => {
   return {
@@ -161,10 +178,11 @@ export const resetTransactions = () => async (dispatch: Dispatch) => {
   dispatch(setTransactions([]));
 };
 
-export const setTransactions = (transactions: any[]) => {
+export const setTransactions = (transactions: any[], walletId?: string) => {
   return {
     type: ActionType.SET_TRANSACTIONS,
     payload: transactions,
+    meta: {walletId},
   };
 };
 
