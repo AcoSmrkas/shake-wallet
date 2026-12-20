@@ -22,7 +22,6 @@ export function OnboardingModal(props: Props) {
 type HeaderProps = {
   currentStep?: number;
   maxStep?: number;
-  backBtn?: ReactNode;
   onBack?: MouseEventHandler;
   onClose?: MouseEventHandler;
 }
@@ -31,7 +30,6 @@ export function OnboardingModalHeader(props: HeaderProps) {
   const {
     currentStep,
     maxStep,
-    backBtn,
     onBack,
     onClose,
   } = props;
@@ -40,12 +38,9 @@ export function OnboardingModalHeader(props: HeaderProps) {
 
   return (
     <div className="onboarding-modal__header">
-      <div
-        className="onboarding-modal__header__back"
-        onClick={onBack}
-      >
-        {backBtn}
-      </div>
+      {onBack && (
+        <Icon fontAwesome="fa-arrow-left" onClick={onBack} size={1.25} />
+      )}
       <div
         className="onboarding-modal__header__actions"
       >

@@ -8,7 +8,6 @@ import {createWallet, useInitialized, useWalletIDs} from "@src/ui/ducks/wallet";
 import TermsOfUse from "@src/ui/pages/Onboarding/terms";
 import Button, {ButtonType} from "@src/ui/components/Button";
 import Checkbox from "@src/ui/components/Checkbox";
-import Icon from "@src/ui/components/Icon";
 import Input from "@src/ui/components/Input";
 import ErrorMessage from "@src/ui/components/ErrorMessage";
 import {
@@ -175,7 +174,6 @@ function Welcome(props: {}): ReactElement {
   return (
     <OnboardingModal onClose={() => null}>
       <OnboardingModalHeader
-        backBtn={initialized ? "Back" : undefined}
         onBack={initialized ? () => history.push("/") : undefined}
       />
       <OnboardingModalContent center>
@@ -262,11 +260,6 @@ function Terms(props: {
         // In place (mobile) Welcome is one step back. A desktop onboarding
         // tab starts here, so there is nothing to go back to; the arrow used
         // to show there and do nothing.
-        backBtn={
-          isMobileBrowser() ? (
-            <Icon fontAwesome="fa-arrow-left" size={1.25} />
-          ) : undefined
-        }
         onBack={
           isMobileBrowser()
             ? () => history.push("/onboarding/welcome")
@@ -353,7 +346,6 @@ function NameYourWallet(props: {
   return (
     <OnboardingModal>
       <OnboardingModalHeader
-        backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={onBack}
         onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={2}
@@ -438,7 +430,6 @@ function CreatePassword(props: {
   return (
     <OnboardingModal>
       <OnboardingModalHeader
-        backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={() => history.push("/onboarding/name-your-wallet")}
         onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={3}
@@ -511,7 +502,6 @@ function SeedWarning(props: {isImporting: boolean}): ReactElement {
   return (
     <OnboardingModal>
       <OnboardingModalHeader
-        backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={() => history.push("/onboarding/create-password")}
         onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={4}
@@ -579,7 +569,6 @@ function RevealSeedphrase(props: {
   return (
     <OnboardingModal>
       <OnboardingModalHeader
-        backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={() => history.push("/onboarding/seedphrase-warning")}
         onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={5}
@@ -700,7 +689,6 @@ function ConfirmSeedphrase(props: {
   return (
     <OnboardingModal>
       <OnboardingModalHeader
-        backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={onBack}
         onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={5}
@@ -879,7 +867,6 @@ function ConnectLedger(props: {
   return (
     <OnboardingModal>
       <OnboardingModalHeader
-        backBtn={<Icon fontAwesome="fa-arrow-left" size={1.25} />}
         onBack={() => history.push("/onboarding/create-password")}
         onClose={initialized ? () => closeOnboarding(history) : undefined}
         currentStep={4}

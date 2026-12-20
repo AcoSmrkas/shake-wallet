@@ -20,20 +20,25 @@
 
   &__header {
     @extend %row-nowrap;
-    height: 1.125rem;
     flex: 0 0 auto;
     align-items: center;
     padding: 1rem 1.25rem;
 
-    &__back {
-      @extend %lite-font;
-      @extend %clickable;
-      color: variables.$primary-blue;
+    // A larger area to click than the icon itself.
+    .icon {
+      position: relative;
+
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -.75rem;
+      }
     }
 
     &__steps {
       @extend %lite-font;
-      color: variables.$primary-blue;
+      color: variables.$secondary-text;
+      font-variant-numeric: tabular-nums;
     }
 
     &__actions {

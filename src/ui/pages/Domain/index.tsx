@@ -101,7 +101,7 @@ export default function DomainPage(): ReactElement {
             size={1.25}
             onClick={() => history.push(`/?defaultTab=domains`)}
           />
-          <span onClick={() => () => history.push(`/?defaultTab=domains`)}>
+          <span onClick={() => history.push(`/?defaultTab=domains`)}>
             Back
           </span>
         </div>
