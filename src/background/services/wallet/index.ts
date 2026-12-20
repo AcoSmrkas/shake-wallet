@@ -40,6 +40,8 @@ import nodeService from "../node";
 import crypto from "crypto";
 const Mnemonic = require("hsd/lib/hd/mnemonic");
 const WalletDB = require("hsd/lib/wallet/walletdb");
+const TXDB = require("hsd/lib/wallet/txdb");
+const {MapRecord} = require("hsd/lib/wallet/records");
 const Network = require("hsd/lib/protocol/network");
 const Covenant = require("hsd/lib/primitives/covenant");
 const rules = require("hsd/lib/covenants/rules");
@@ -48,6 +50,7 @@ const Address = require("hsd/lib/primitives/address");
 const TX = require("hsd/lib/primitives/tx");
 const NameState = require("hsd/lib/covenants/namestate");
 const common = require("hsd/lib/wallet/common");
+const Account = require("hsd/lib/wallet/account");
 const ChainEntry = require("hsd/lib/blockchain/chainentry");
 const MTX = require("hsd/lib/primitives/mtx");
 const Output = require("hsd/lib/primitives/output");
@@ -57,8 +60,23 @@ const policy = require("hsd/lib/protocol/policy");
 const BN = require("bcrypto/lib/bn.js");
 const bdb = require("bdb");
 const DB = require("bdb/lib/db");
-const layout = require("hsd/lib/wallet/layout").txdb;
+const {txdb: layout, wdb: walletLayout} = require("hsd/lib/wallet/layout");
+// Blinds hold the value of each bid. It is not on the chain, and a bid cannot
+// be revealed without it, so nothing that empties the index may delete them.
+const BLINDS = layout.v.min()[0];
+const NAME_STATES = layout.A.min()[0];
+const ALL_KEYS = {gte: Buffer.from([0x00]), lte: Buffer.from([0xff])};
 const {Resource} = require("hsd/lib/dns/resource");
+
+type Scan = {
+  walletId: string;
+  stopped: boolean;
+  // The block it goes up to, and the ones below it, see _loadBlocks.
+  tip: {hash: string; height: number};
+  blocks: Map<number, any>;
+  // How many addresses it has scanned, by account and branch.
+  depths: Map<string, number>;
+};
 
 type FundingOptions = {
   account: string | number;
@@ -101,8 +119,35 @@ const {types, typesByVal} = rules;
 const networkType = process.env.NETWORK_TYPE || "main";
 
 const LOOKAHEAD = 100;
+const MAX_SCAN_PASSES = 10;
+// A block further below the tip than this is not expected to be replaced.
+const REORG_LIMIT = 100;
 const ONE_MINUTE = 60000;
 const MAGIC_STRING = `handshake signed message:\n`;
+
+// hsd moves an account by 200 addresses at most. For more it fails an assertion,
+// but only after it has added the TX that pays the address. A scan knows later
+// addresses than that, so go there in steps.
+const {syncDepth} = Account.prototype;
+Account.prototype.syncDepth = async function (
+  b: any,
+  receive: number,
+  change: number
+) {
+  let result = null;
+
+  do {
+    const key = await syncDepth.call(
+      this,
+      b,
+      Math.min(receive, this.receiveDepth + this.lookahead + 1),
+      Math.min(change, this.changeDepth + this.lookahead + 1)
+    );
+    result = key || result;
+  } while (receive > this.receiveDepth || change > this.changeDepth);
+
+  return result;
+};
 
 declare interface WalletService {
   transactions?: any[] | null;
@@ -126,7 +171,7 @@ declare interface WalletService {
   _run: number;
   _stateSeq: number;
   _reconciledNames: Set<string>;
-  forceStopRescan: boolean;
+  _scan: Scan | null;
   nodeService: any;
 }
 
@@ -151,7 +196,7 @@ class WalletService extends GenericService {
     this.locked = true;
     this.rescanning = false;
     this.watchOnly = false;
-    this.forceStopRescan = false;
+    this._scan = null;
     this._getTxNonce = 0;
     this._getNameNonce = 0;
     this._txsSignature = null;
@@ -283,7 +328,7 @@ class WalletService extends GenericService {
   };
 
   getState = async () => {
-    // wipe() (Reset Wallet) deletes the tip records and nothing in the scan
+    // Reset Wallet deletes the tip records and nothing in the scan
     // path writes them back, so getTip() throws until the worker restarts.
     // Throwing here made every pushState() fail silently for that whole
     // rescan, and fetchWalletState fail in a freshly opened popup.
@@ -336,7 +381,7 @@ class WalletService extends GenericService {
   };
 
   // Pure UI notification, and getState reads wdb.getTip(), which THROWS when
-  // the tip record is missing — exactly what resetWallet's wdb.wipe() leaves
+  // the tip record is missing — exactly what resetWallet leaves
   // behind. Awaiting this in sync code turned a cosmetic failure into a
   // latched rescanning flag that stopped the wallet syncing for the rest of
   // the worker's life. Nothing here is worth failing a caller over.
@@ -413,10 +458,9 @@ class WalletService extends GenericService {
     await pushMessage(setReceiveAddress(id, 0, address));
   };
 
-  // Every change of selection bumps _selectionGen. A scan derives each
-  // address window from this.selectedID as it goes, so comparing ids at the
-  // end missed a switch away and back mid-scan; comparing generations does
-  // not.
+  // Every change of selection bumps _selectionGen. Comparing ids at the end of
+  // a scan missed a switch away and back, or a wallet that was removed and made
+  // again; comparing generations does not.
   _setSelectedID = (id: string) => {
     if (this.selectedID !== id) this._selectionGen++;
     this.selectedID = id;
@@ -429,31 +473,47 @@ class WalletService extends GenericService {
   resetWallet = async () => {
     // Clear the local transaction index (coins, txs) and re-sync from the
     // chain. hsd's per-wallet remove() does async DB reads inside an IndexedDB
-    // iterator, which throws "Iterator ended early" in the browser. wipe()'s
-    // iterator callback is synchronous, so it is browser-safe. With an empty
+    // iterator, which throws "Iterator ended early" in the browser. The
+    // callback here is synchronous, so it is browser-safe. With an empty
     // index the rescan re-adds every tx via hsd's insert() path instead of the
     // asserting confirm() path — which is what recovers a wallet whose own
     // broadcast covenant tx got stuck unconfirmed.
-    await this.wdb.wipe();
+    // A scan that is still running would go on from where it is, without the
+    // TXs before that, so it ends here.
+    this._endScan();
+    const unlock = await this.wdb.txLock.lock();
 
-    this.transactions = null;
-    this.domains = null;
+    try {
+      const ids = (await this.wdb.getWallets()).filter(
+        (w: string) => w !== "primary"
+      );
 
-    const ids = (await this.wdb.getWallets()).filter(
-      (w: string) => w !== "primary"
-    );
+      // Before the index, so that a reset that is cut short is still followed
+      // by a full scan.
+      for (const id of ids) {
+        await del(this.store, `latest_block_${id}`);
+        await del(this.store, `tx_queue_${id}`);
+        await del(this.store, `sync_skipped_${id}`);
+      }
 
-    for (const id of ids) {
-      await del(this.store, `latest_block_${id}`);
-      await del(this.store, `tx_queue_${id}`);
-      await del(this.store, `sync_skipped_${id}`);
+      // The records wdb.wipe() deletes, and the pending TXs (T) and names (N)
+      // it forgets, except for the blinds, t[wid]v[hash].
+      await deleteKeys(this.wdb.db, (key) => {
+        const type = String.fromCharCode(key[0]);
+        if (type === "t" && key[5] === BLINDS) return false;
+        return "bcetohRTN".includes(type);
+      });
+
+      this.transactions = null;
+      this.domains = null;
+    } finally {
+      this._endScan();
+      unlock();
     }
 
-    // Clear any stale rescanning flag. The caller kicks off a fresh rescan
-    // once this returns (firing it here races with the wipe committing), which
-    // rebuilds the index via the insert path. The last sync's outcome no
-    // longer describes the wiped index either.
-    this.rescanning = false;
+    // The caller kicks off a fresh rescan once this returns (firing it here
+    // races with the wipe committing), which rebuilds the index via the insert
+    // path. The last sync's outcome no longer describes the wiped index.
     this._syncStatus = null;
     this._skippedByWallet.clear();
     this.pushState();
@@ -475,9 +535,7 @@ class WalletService extends GenericService {
     }
 
     const wdb: any = this.wdb;
-    const layoutMod = require("hsd/lib/wallet/layout");
-    const wl = layoutMod.wdb;
-    const tl = layoutMod.txdb;
+    const wl = walletLayout;
 
     const wid = await wdb.ensureWID(walletName);
     const stringId = wid !== -1 ? await wdb.getID(wid) : null;
@@ -489,98 +547,59 @@ class WalletService extends GenericService {
       throw new Error("Cannot remove primary wallet.");
     }
 
-    const unlock1 = await wdb.readLock.lock(wid);
+    this._endScan(walletName);
+
+    // txLock first. A scan holds it and then reads the wallet, which takes the
+    // readLock; in the other order the two waited for each other forever.
+    const unlock1 = await wdb.txLock.lock();
     const unlock2 = await wdb.writeLock.lock();
-    const unlock3 = await wdb.txLock.lock();
+    const unlock3 = await wdb.readLock.lock(wid);
 
     try {
-      const b = wdb.db.batch();
+      // Drop the extension's cached per-wallet data. Before the wallet, so that
+      // a new one with this name is never taken for synced.
+      await del(this.store, `latest_block_${walletName}`);
+      await del(this.store, `tx_queue_${walletName}`);
+      await del(this.store, `sync_skipped_${walletName}`);
+      this._skippedByWallet.delete(walletName);
 
-      b.del(wl.w.encode(wid));
-      b.del(wl.W.encode(wid));
-      b.del(wl.l.encode(stringId));
-
-      // Paths — collect, then remove this wid from the global path map.
-      const pathHashes: any[] = [];
-      await wdb.db
-        .iterator({gte: wl.P.min(wid), lte: wl.P.max(wid)})
-        .each((key: Buffer) => {
-          const [, hash] = wl.P.decode(key);
-          b.del(key);
-          pathHashes.push(hash);
-        });
-      for (const hash of pathHashes) await wdb.removePathMap(b, hash, wid);
-
-      // Names — collect, then remove this wid from the global name map.
-      const nameHashes: any[] = [];
-      await wdb.db
-        .iterator({gte: wl.N.min(), lte: wl.N.max()})
-        .each((key: Buffer) => {
-          const [hash] = wl.N.decode(key);
-          nameHashes.push(hash);
-        });
-      for (const hash of nameHashes) await wdb.removeNameMap(b, hash, wid);
-
-      // Plain per-wid ranges (safe to delete inside the cursor: no await).
-      const removeRange = async (opt: any) => {
-        await wdb.db.iterator(opt).each((key: Buffer) => b.del(key));
-      };
-      await removeRange({gte: wl.r.min(wid), lte: wl.r.max(wid)});
-      await removeRange({gte: wl.a.min(wid), lte: wl.a.max(wid)});
-      await removeRange({gte: wl.i.min(wid), lte: wl.i.max(wid)});
-      await removeRange({gte: wl.n.min(wid), lte: wl.n.max(wid)});
-      await removeRange({gt: wl.t.encode(wid), lt: wl.t.encode(wid + 1)});
-
-      // TXDB bucket: block map, spent-outpoint map, tx map.
-      const bucket = wdb.db.bucket(wl.t.encode(wid));
-
-      const blockHeights: number[] = [];
-      await bucket
-        .iterator({gte: tl.b.min(), lte: tl.b.max()})
-        .each((key: Buffer) => {
-          const [height] = tl.b.decode(key);
-          blockHeights.push(height);
-        });
-      for (const height of blockHeights)
-        await wdb.removeBlockMap(b, height, wid);
-
-      const outpoints: any[] = [];
-      await bucket
-        .iterator({gte: tl.s.min(), lte: tl.s.max(), keys: true})
-        .each((key: Buffer) => {
-          const [hash, index] = tl.s.decode(key);
-          outpoints.push([hash, index]);
-        });
-      for (const [hash, index] of outpoints)
-        await wdb.removeOutpointMap(b, hash, index, wid);
-
-      const txHashes: any[] = [];
-      await bucket
-        .iterator({gte: tl.p.min(), lte: tl.p.max(), keys: true})
-        .each((key: Buffer) => {
-          const [hash] = tl.p.decode(key);
-          txHashes.push(hash);
-        });
-      for (const hash of txHashes) await wdb.removeTXMap(b, hash, wid);
-
+      // Waits for whatever still uses the wallet, like a new account, and stops
+      // everything after that. Only then is it known what there is to delete.
       const wallet = wdb.wallets.get(wid);
       if (wallet) {
         await wallet.destroy();
         wdb.unregister(wallet);
       }
 
+      const b = wdb.db.batch();
+
+      b.del(wl.w.encode(wid));
+      b.del(wl.W.encode(wid));
+      b.del(wl.l.encode(stringId));
+
+      await dropWids(wdb.db, b, SHARED_MAPS, (id) => id === wid);
+
+      // Plain per-wid ranges (safe to delete inside the cursor: no await).
+      const removeRange = async (opt: any) => {
+        await wdb.db.iterator(opt).each((key: Buffer) => b.del(key));
+      };
+      await removeRange({gte: wl.P.min(wid), lte: wl.P.max(wid)});
+      await removeRange({gte: wl.r.min(wid), lte: wl.r.max(wid)});
+      await removeRange({gte: wl.a.min(wid), lte: wl.a.max(wid)});
+      await removeRange({gte: wl.i.min(wid), lte: wl.i.max(wid)});
+      await removeRange({gte: wl.n.min(wid), lte: wl.n.max(wid)});
+      await removeRange({gt: wl.t.encode(wid), lt: wl.t.encode(wid + 1)});
+
       await b.write();
     } finally {
+      this._endScan(walletName);
       unlock3();
       unlock2();
       unlock1();
     }
 
-    // Drop the extension's cached per-wallet data.
-    await del(this.store, `latest_block_${walletName}`);
-    await del(this.store, `tx_queue_${walletName}`);
-    await del(this.store, `sync_skipped_${walletName}`);
-    this._skippedByWallet.delete(walletName);
+    // The last one may be the progress of the scan that was ended.
+    await this.pushShakeMessage("");
 
     // Another wallet was selected while this one was being removed.
     if (this.selectedID !== walletName) {
@@ -1068,9 +1087,7 @@ class WalletService extends GenericService {
 
       if (!coin) return null;
 
-      const b = wallet.txdb.bucket.batch();
-      b.put(layout.A.encode(ns.nameHash), ns.encode());
-      await b.write();
+      await this._putNameState(wallet, ns);
 
       console.warn(
         `Adopted the node's namestate for "${name}": the local owner was ` +
@@ -1265,17 +1282,24 @@ class WalletService extends GenericService {
     if (!nameInfo || !nameInfo.result) throw new Error("cannot get name info");
     const ns = new NameState().fromJSON(nameInfo.result.info);
 
-    const b = wallet.txdb.bucket.batch();
+    await this._putNameState(wallet, ns);
+  };
 
-    const {nameHash} = ns;
+  // A rebuild replaces the whole index, so this waits until it is done.
+  _putNameState = async (wallet: any, ns: any) => {
+    const unlock = await wallet.writeLock.lock();
 
-    if (ns.isNull()) {
-      b.del(layout.A.encode(nameHash));
-    } else {
-      b.put(layout.A.encode(nameHash), ns.encode());
+    try {
+      const b = wallet.txdb.bucket.batch();
+      const key = layout.A.encode(ns.nameHash);
+
+      if (ns.isNull()) b.del(key);
+      else b.put(key, ns.encode());
+
+      await b.write();
+    } finally {
+      unlock();
     }
-
-    await b.write();
   };
 
   getNonce = async (nameHash: string, addr: string, bid: number) => {
@@ -1316,6 +1340,19 @@ class WalletService extends GenericService {
     return blind.toString("hex");
   };
 
+  // Wallets with the same seed share the records of their addresses. hsd reads
+  // and writes those without a lock, so everything that changes them, here and
+  // in a scan, a reset or a removal, holds this one.
+  _withTxLock = async (change: () => Promise<any>): Promise<any> => {
+    const unlock = await this.wdb.txLock.lock();
+
+    try {
+      return await change();
+    } finally {
+      unlock();
+    }
+  };
+
   createWallet = async (options: {
     id: string;
     passphrase: string;
@@ -1326,7 +1363,7 @@ class WalletService extends GenericService {
   }) => {
     await this.exec("setting", "setAnalytics", options.optIn);
     
-    const wallet = await this.wdb.create(options);
+    const wallet = await this._withTxLock(() => this.wdb.create(options));
     const balance = await wallet.getBalance();
 
     await this.selectWallet(options.id);
@@ -1352,10 +1389,17 @@ class WalletService extends GenericService {
 
     if (!wallet) return null;
 
-    const result = await wallet.createAccount(options, passphrase);
+    const result = await this._withTxLock(() =>
+      wallet.createAccount(options, passphrase)
+    );
     this._accountChanges++;
     await this.pushState();
     const balance = await wallet.getBalance(result.accountIndex);
+
+    // The account may have been used before this wallet was restored.
+    this.checkForRescan().catch((e) =>
+      console.error("checkForRescan failed:", e)
+    );
 
     return {
       wid: walletId,
@@ -2596,23 +2640,80 @@ class WalletService extends GenericService {
     await b.write();
   };
 
-  insertTransactions = async (transactions: any[]) => {
-    transactions = transactions.sort((a, b) => {
-      if (a.height > b.height) return 1;
-      if (b.height > a.height) return -1;
-      if (a.index > b.index) return 1;
-      if (b.index > a.index) return -1;
-      return 0;
+  _startScan = (): Scan => {
+    const scan: Scan = {
+      walletId: this.selectedID,
+      stopped: false,
+      tip: {hash: "", height: 0},
+      blocks: new Map(),
+      depths: new Map(),
+    };
+    this._scan = scan;
+    this.rescanning = true;
+    return scan;
+  };
+
+  // Ends the running scan, or only one of the given wallet, and lets the next
+  // one start. Reset Wallet and removing a wallet do this with the txLock held,
+  // so the old scan cannot write anything afterwards, see _lockScan.
+  _endScan = (walletId?: string) => {
+    if (!this._scan || (walletId && this._scan.walletId !== walletId)) return;
+    this._scan.stopped = true;
+    this._scan = null;
+    this.rescanning = false;
+  };
+
+  _checkScan = (scan?: Scan) => {
+    if (scan?.stopped) throw new Error("rescan stopped.");
+  };
+
+  // Everything a scan writes is written with this lock held.
+  _lockScan = async (scan: Scan) => {
+    const unlock = await this.wdb.txLock.lock();
+    if (!scan.stopped) return unlock;
+    unlock();
+    throw new Error("rescan stopped.");
+  };
+
+  _getEntry = async (scan: Scan, {height, block}: any) => {
+    const entryOption =
+      scan.blocks.get(height) ||
+      (await this.exec("node", "getBlockEntry", height, block));
+
+    if (block && entryOption.hash !== block) {
+      throw new Error(`Block ${block} is not on the chain.`);
+    }
+
+    // TODO figure out why chainwork param fails assertion
+    delete entryOption.chainwork;
+
+    return new ChainEntry({
+      ...entryOption,
+      version: Number(entryOption.version),
+      hash: Buffer.from(entryOption.hash, "hex"),
+      prevBlock: Buffer.from(entryOption.prevBlock, "hex"),
+      merkleRoot: Buffer.from(entryOption.merkleRoot, "hex"),
+      witnessRoot: Buffer.from(entryOption.witnessRoot, "hex"),
+      treeRoot: Buffer.from(entryOption.treeRoot, "hex"),
+      reservedRoot: Buffer.from(entryOption.reservedRoot, "hex"),
+      extraNonce: Buffer.from(entryOption.extraNonce, "hex"),
+      mask: Buffer.from(entryOption.mask, "hex"),
+      height: Number(entryOption.height),
+      chainwork:
+        entryOption.chainwork && BN.from(entryOption.chainwork, 16, "be"),
     });
+  };
 
-    const txMap: {[hash: string]: string} = {};
-
-    transactions = transactions.reduce((acc, tx) => {
-      if (txMap[tx.hash]) return acc;
-      txMap[tx.hash] = tx.hash;
-      acc.push(tx);
-      return acc;
-    }, []);
+  // Adds TXs to a wallet, each in a write of its own. A rebuild passes a copy
+  // of the wallet and all the block entries, and holds the locks already.
+  insertTransactions = async (
+    scan: Scan,
+    wallet: any,
+    transactions: any[],
+    entries?: Map<string, any>
+  ): Promise<string[]> => {
+    const found = transactions;
+    transactions = sortByChain(found.filter(({height}) => height > 0));
 
     await this.pushShakeMessage(`Found ${transactions.length} transaction.`);
 
@@ -2621,26 +2722,17 @@ class WalletService extends GenericService {
     // letting a tx that can never be inserted (e.g. a covenant whose parent
     // coin is unconfirmed in this wallet) wedge the whole sync in an endless
     // back-up-and-retry loop.
-    // Pinned once. this.selectedID can change under a scan if the user
-    // switches wallets, which would point the repair at a wallet that never
-    // saw the failure.
-    const walletId = this.selectedID;
     const attempts: {[index: number]: number} = {};
     const repaired: {[index: number]: boolean} = {};
     const reverts: {[index: number]: {nameHash: Buffer; raw: Buffer}[]} = {};
     const skipped = new Set<string>();
     const MAX_TX_ATTEMPTS = 25;
+    let rebuild = false;
     for (let i = 0; i < transactions.length; i++) {
-      if (this.forceStopRescan) {
-        this.forceStopRescan = false;
-        this.rescanning = false;
-        await this.pushState();
-        throw new Error("rescan stopped.");
-      }
-      const unlock = await this.wdb.txLock.lock();
+      this._checkScan(scan);
+      const unlock = entries ? null : await this._lockScan(scan);
       try {
         const tx = mapOneTx(transactions[i]);
-        const wallet = await this.wdb.get(walletId);
         const wtx = await wallet.getTX(
           Buffer.from(transactions[i].hash, "hex")
         );
@@ -2653,44 +2745,25 @@ class WalletService extends GenericService {
           continue;
         }
 
-        if (transactions[i].height <= 0) {
-          continue;
-        }
+        const entry =
+          entries?.get(transactions[i].hash) ||
+          (await this._getEntry(scan, transactions[i]));
 
-        const entryOption = await this.exec(
-          "node",
-          "getBlockEntry",
-          transactions[i].height
-        );
-
-        // TODO figure out why chainwork param fails assertion
-        delete entryOption.chainwork;
-        
-        const entry = new ChainEntry({
-          ...entryOption,
-          version: Number(entryOption.version),
-          hash: Buffer.from(entryOption.hash, "hex"),
-          prevBlock: Buffer.from(entryOption.prevBlock, "hex"),
-          merkleRoot: Buffer.from(entryOption.merkleRoot, "hex"),
-          witnessRoot: Buffer.from(entryOption.witnessRoot, "hex"),
-          treeRoot: Buffer.from(entryOption.treeRoot, "hex"),
-          reservedRoot: Buffer.from(entryOption.reservedRoot, "hex"),
-          extraNonce: Buffer.from(entryOption.extraNonce, "hex"),
-          mask: Buffer.from(entryOption.mask, "hex"),
-          height: Number(entryOption.height),
-          chainwork:
-            entryOption.chainwork && BN.from(entryOption.chainwork, 16, "be"),
-        });
-        
         // If the wallet already holds this tx unconfirmed (it broadcast it),
         // drop it so the confirmed re-add takes hsd's insert path instead of
         // confirm(), which asserts on an input spent while unconfirmed (our own
-        // finalize/transfer). txdb.remove is browser-safe.
+        // finalize/transfer). txdb.remove is browser-safe. It also removes
+        // every pending tx that spends this one, so then rebuild instead.
         if (wtx) {
-          await wallet.remove(Buffer.from(transactions[i].hash, "hex"));
+          for (let k = 0; k < tx.outputs.length && !rebuild; k++) {
+            rebuild = await wallet.txdb.isSpent(wtx.hash, k);
+          }
+          if (rebuild) break;
+          await wallet.remove(wtx.hash);
         }
 
-        await this.wdb._addTX(tx, entry);
+        // Only to this wallet. The others get it, in order, from their own scan.
+        await (entries ? wallet._add(tx, entry) : wallet.add(tx, entry));
 
         // A later index can back up over this one; if it lands the second
         // time it is no longer a casualty, and a successful insert means the
@@ -2710,7 +2783,6 @@ class WalletService extends GenericService {
           repaired[i] = true;
 
           try {
-            const wallet = await this.wdb.get(walletId);
             const cleared = await this._resetLocalNameState(
               wallet,
               mapOneTx(transactions[i])
@@ -2740,10 +2812,7 @@ class WalletService extends GenericService {
           delete reverts[i];
 
           try {
-            await this._restoreLocalNameState(
-              await this.wdb.get(walletId),
-              toRestore
-            );
+            await this._restoreLocalNameState(wallet, toRestore);
             console.warn(
               `Restored local namestate for ` +
                 `${toRestore
@@ -2778,9 +2847,11 @@ class WalletService extends GenericService {
         // as skipped.
         i = Math.max(i - 2, -1);
       } finally {
-        await unlock();
+        if (unlock) unlock();
       }
     }
+
+    if (rebuild) return this._rebuildIndex(scan, wallet, found);
 
     // A skipped transaction leaves the wallet quietly wrong — a missing name,
     // a missing balance. Hand it back rather than pushing a message here:
@@ -2972,127 +3043,464 @@ class WalletService extends GenericService {
     return this.signMessageWithName(name, msg, this.passphrase, walletId);
   };
 
-  async shouldContinue() {
-    if (this.forceStopRescan) {
-      this.forceStopRescan = false;
-      this.rescanning = false;
-      await this.pushState();
-      throw new Error("rescan stopped.");
-    }
-  }
-
   async genAddresses(
     startDepth: number,
     endDepth: number,
     changeOrReceive: "change" | "receive",
-    walletId = this.selectedID
+    walletId = this.selectedID,
+    accountIndex = 0,
+    scan?: Scan
   ): Promise<string[]> {
     const wallet = await this.wdb.get(walletId);
-    const account = await wallet.getAccount("default");
-    const addresses = [];
-
-    let b;
+    const account = await wallet.getAccount(accountIndex);
+    const addresses: string[] = [];
+    const paths: any[] = [];
 
     for (let i = startDepth; i < endDepth; i++) {
-      await this.shouldContinue();
+      this._checkScan(scan);
       const key =
         changeOrReceive === "change"
           ? account.deriveChange(i)
           : account.deriveReceive(i);
-      const receive = key.getAddress().toString(this.network);
       const path = key.toPath();
-      if (!(await this.wdb.hasPath(account.wid, path.hash))) {
-        b = b || this.wdb.db.batch();
-        await this.wdb.savePath(b, account.wid, path);
-      }
-      addresses.push(receive);
+      if (!(await this.wdb.hasPath(account.wid, path.hash))) paths.push(path);
+      addresses.push(key.getAddress().toString(this.network));
     }
 
-    if (b) {
+    if (!paths.length) return addresses;
+
+    const unlock = scan
+      ? await this._lockScan(scan)
+      : await this.wdb.txLock.lock();
+
+    try {
+      // It may have been removed by now, and must not get addresses again.
+      if (!(await this.wdb.getID(account.wid))) {
+        throw new Error(`Cannot find wallet - ${walletId}`);
+      }
+
+      const b = this.wdb.db.batch();
+      for (const path of paths) {
+        await this.wdb.savePath(b, account.wid, path);
+      }
       await b.write();
+    } finally {
+      unlock();
     }
 
     return addresses;
   }
 
-  getAllReceiveTXs = async (
+  // Every TX of one branch of an account, up to the first window of addresses
+  // that was never used.
+  _getBranchTXs = async (
+    scan: Scan,
+    wallet: any,
+    accountIndex: number,
+    branch: "change" | "receive",
     startBlock: number,
-    endBlock: number,
-    startDepth = 0,
-    endDepth = LOOKAHEAD,
-    transactions: any[] = []
+    endBlock: number
   ): Promise<any[]> => {
-    await this.pushShakeMessage(
-      `Scanning receive depth ${startDepth}-${endDepth}...`
-    );
-    const addresses = await this.genAddresses(startDepth, endDepth, "receive");
+    let transactions: any[] = [];
+    const account = await wallet.getAccount(accountIndex);
+    this._checkScan(scan);
+    const used = account[`${branch}Depth`];
 
-    const newTXs = await this.exec(
-      "node",
-      "getTXByAddresses",
-      addresses,
-      startBlock,
-      endBlock
-    );
+    for (let depth = 0; ; depth += LOOKAHEAD) {
+      await this.pushShakeMessage(
+        `Scanning ${branch} depth ${depth}-${depth + LOOKAHEAD}...`
+      );
+      const addresses = await this.genAddresses(
+        depth,
+        depth + LOOKAHEAD,
+        branch,
+        scan.walletId,
+        accountIndex,
+        scan
+      );
 
-    if (!newTXs.length) {
-      return transactions;
+      const newTXs = await this.exec(
+        "node",
+        "getTXByAddresses",
+        addresses,
+        startBlock,
+        endBlock
+      );
+
+      if (!newTXs.length && depth + LOOKAHEAD >= used) {
+        scan.depths.set(`${accountIndex}/${branch}`, depth + LOOKAHEAD);
+        return transactions;
+      }
+
+      transactions = transactions.concat(newTXs);
+    }
+  };
+
+  // Adding TXs can move an account past the addresses that were scanned. It can
+  // also make hsd save an address that a TX it already has pays. hsd does not
+  // add that part later: the output then has no coin, spent or not. The other
+  // way around, a coin is left unspent if its spender was added before it.
+  _isComplete = async (scan: Scan, wallet: any): Promise<boolean> => {
+    for (const [id, depth] of scan.depths) {
+      const [accountIndex, branch] = id.split("/");
+      const account = await wallet.getAccount(Number(accountIndex));
+      this._checkScan(scan);
+      if (account[`${branch}Depth`] > depth) return false;
     }
 
-    transactions = transactions.concat(newTXs);
-    return await this.getAllReceiveTXs(
-      startBlock,
-      endBlock,
-      startDepth + LOOKAHEAD,
-      endDepth + LOOKAHEAD,
-      transactions
+    const toId = (hash: Buffer, index: number) =>
+      `${hash.toString("hex")}/${index}`;
+    const getIds = async (type: string): Promise<Set<string>> => {
+      const ids = await wallet.txdb.bucket.keys({
+        gte: layout[type].min(),
+        lte: layout[type].max(),
+        parse: (key: Buffer) => {
+          const [hash, index] = layout[type].decode(key);
+          return toId(hash, index);
+        },
+      });
+      return new Set(ids);
+    };
+
+    const hashes = await this.wdb.getWalletHashes(wallet.wid);
+    const ours = new Set(hashes.map((hash: Buffer) => hash.toString("hex")));
+    const history = await wallet.getHistory();
+    const coins = await getIds("c");
+    const spent = await getIds("d");
+
+    for (const {hash, tx} of history) {
+      for (let i = 0; i < tx.inputs.length; i++) {
+        const {prevout} = tx.inputs[i];
+        const id = toId(prevout.hash, prevout.index);
+        if (spent.has(toId(hash, i))) coins.add(id);
+        else if (coins.has(id)) return false;
+      }
+    }
+
+    return history.every(({hash, tx}: any) =>
+      tx.outputs.every((output: any, i: number) => {
+        const address = output.getHash();
+        if (!address || !ours.has(address.toString("hex"))) return true;
+        return coins.has(toId(hash, i));
+      })
     );
   };
 
-  getAllChangeTXs = async (
-    startBlock: number,
-    endBlock: number,
-    startDepth = 0,
-    endDepth = LOOKAHEAD,
-    transactions: any[] = []
-  ): Promise<any[]> => {
-    await this.pushShakeMessage(
-      `Scanning change depth ${startDepth}-${endDepth}...`
-    );
-    const addresses = await this.genAddresses(startDepth, endDepth, "change");
+  // The blocks that a reorg can still replace, from the tip down to the oldest
+  // one that has a TX of ours. Each names the one below it, so they are all on
+  // one chain, also if the node changes to another one during the scan. The TXs
+  // found have to be on it too, or the scan stops and the next one tries again.
+  _loadBlocks = async (scan: Scan, wallet: any, transactions: any[]) => {
+    const {tip, blocks} = scan;
+    let lowest = Infinity;
+    let {hash} = tip;
 
-    const newTXs = await this.exec(
-      "node",
-      "getTXByAddresses",
-      addresses,
-      startBlock,
-      endBlock
-    );
-
-    if (!newTXs.length) {
-      return transactions;
+    for (const {height} of [...transactions, ...(await wallet.getHistory())]) {
+      if (height <= 0 || height > tip.height) continue;
+      if (height >= tip.height - REORG_LIMIT) lowest = Math.min(lowest, height);
     }
 
-    transactions = transactions.concat(newTXs);
-    return await this.getAllChangeTXs(
-      startBlock,
-      endBlock,
-      startDepth + LOOKAHEAD,
-      endDepth + LOOKAHEAD,
-      transactions
+    blocks.clear();
+
+    for (let height = tip.height; height >= lowest; height--) {
+      this._checkScan(scan);
+      const entry = await this.exec("node", "getBlockEntry", height, hash);
+      if (entry.hash !== hash) throw new Error("The chain has changed.");
+      blocks.set(height, entry);
+      hash = entry.prevBlock;
+    }
+
+    for (const {height, block} of transactions) {
+      const entry = blocks.get(height);
+      if (entry && block && entry.hash !== block) {
+        throw new Error("The chain has changed.");
+      }
+    }
+  };
+
+  // Whether the block of a TX that the wallet has is still on the chain. One
+  // that is above the tip may be, the node is behind then.
+  _isOnChain = (scan: Scan, {height, block}: any): boolean => {
+    const entry = scan.blocks.get(height);
+    return !entry || entry.hash === block.toString("hex");
+  };
+
+  // Whether the TXs found cannot just be added to the ones the wallet has. hsd
+  // needs them in order: it takes a coin for unspent if its spender came first,
+  // and gets the result of an auction wrong. After a reorg some of the ones it
+  // has are in another block, or in none.
+  _needsRebuild = async (
+    scan: Scan,
+    wallet: any,
+    transactions: any[]
+  ): Promise<boolean> => {
+    if (!(await this._isComplete(scan, wallet))) return true;
+
+    const found = new Map(transactions.map((tx) => [tx.hash, tx]));
+    let newest = 0;
+
+    for (const wtx of await wallet.getHistory()) {
+      const id = wtx.hash.toString("hex");
+      const tx = found.get(id);
+
+      if (wtx.height > 0) {
+        newest = Math.max(newest, wtx.height);
+        found.delete(id);
+
+        if (tx?.height > 0) {
+          if (tx.height !== wtx.height) return true;
+          if (tx.block && tx.block !== wtx.block.toString("hex")) return true;
+        } else if (!this._isOnChain(scan, wtx)) {
+          return true;
+        }
+      } else if (!tx) {
+        // One that came from a reorg, and that the node has dropped since.
+        const credits = await wallet.txdb.getSpentCredits(wtx.tx);
+        if (!credits.some((credit: any) => credit)) return true;
+      }
+    }
+
+    return [...found.values()].some(
+      ({height}) => height > 0 && height <= newest
     );
+  };
+
+  // Makes the TX index of a wallet again from all its TXs. This happens on a
+  // copy in memory, which then replaces the stored index in a single write. A
+  // stop, an error or a restart of the worker before that changes nothing.
+  _rebuildIndex = async (
+    scan: Scan,
+    wallet: any,
+    transactions: any[]
+  ): Promise<string[]> => {
+    const found = new Map(transactions.map((tx) => [tx.hash, tx]));
+    const confirmed = transactions.filter(({height}) => height > 0);
+    const entries = new Map<string, any>();
+    const blocks = new Map<string, any>();
+    const reverted = new Map<string, any>();
+
+    for (const tx of confirmed) {
+      this._checkScan(scan);
+      const id = `${tx.height}/${tx.block}`;
+      if (!blocks.has(id)) blocks.set(id, await this._getEntry(scan, tx));
+      entries.set(tx.hash, blocks.get(id));
+    }
+
+    // Confirmed TXs that the node did not return stay in the wallet, unless
+    // their block is gone. hsd does not keep their position in the block, only
+    // the order they were added in.
+    for (const wtx of await wallet.getHistory()) {
+      const {hash, height, tx} = wtx;
+      const id = hash.toString("hex");
+      if (height <= 0 || entries.has(id)) continue;
+
+      if (!this._isOnChain(scan, wtx)) {
+        reverted.set(id, tx);
+        continue;
+      }
+
+      const block = await wallet.txdb.getBlock(height);
+      let index = -1;
+
+      for (const other of block ? block.hashes : []) {
+        const known = found.get(other.toString("hex"));
+        index = known?.height > 0 ? known.index : index + 1e-6;
+        if (other.equals(hash)) break;
+      }
+
+      confirmed.push({...tx.getJSON(this.network), height, index});
+      entries.set(id, wtx.getBlock());
+    }
+
+    const unlock1 = await this._lockScan(scan);
+
+    try {
+      const unlock2 = await wallet.writeLock.lock();
+
+      try {
+        const history = await wallet.getHistory();
+        const {copy, commit} = await this._copyWallet(wallet, [
+          ...reverted.values(),
+        ]);
+        const skipped = await this.insertTransactions(
+          scan,
+          copy,
+          confirmed,
+          entries
+        );
+
+        // The pending ones, and the ones that a reorg has made pending. hsd
+        // refuses those that lost their coins to a confirmed TX, but not the
+        // ones that spend them. One that spends none of our coins only stays
+        // while the node has it.
+        const pending = history.filter(
+          ({hash, height}: any) =>
+            height <= 0 || reverted.has(hash.toString("hex"))
+        );
+        const lost = new Set<string>();
+        const spent = new Set<string>();
+
+        for (const {inputs} of confirmed) {
+          for (const {prevout} of inputs) spent.add(prevout.hash.toString("hex"));
+        }
+
+        for (const tx of common.sortDeps(pending.map(({tx}: any) => tx))) {
+          let keep = found.has(tx.txid());
+
+          // Confirmed by now.
+          if (await copy.txdb.hasTX(tx.hash())) continue;
+
+          // It has to be confirmed as well then. The node contradicts itself.
+          if (spent.has(tx.txid())) {
+            throw new Error(`TX ${tx.txid()} is pending but already spent.`);
+          }
+
+          for (const {prevout} of tx.inputs) {
+            const {hash, index} = prevout;
+            if (await copy.txdb.hasCoin(hash, index)) keep = true;
+            if (lost.has(hash.toString("hex"))) {
+              keep = false;
+              break;
+            }
+          }
+
+          try {
+            if (keep) await copy._add(tx);
+          } catch (e: any) {
+            // hsd cannot hold every TX as pending, for example a reveal whose
+            // bid is not confirmed any more. If it confirms, a scan finds it.
+            if (e?.code !== "ERR_ASSERTION") throw e;
+            console.warn(`Dropped pending TX ${tx.txid()}:`, e);
+          }
+
+          if (!(await copy.txdb.hasTX(tx.hash()))) lost.add(tx.txid());
+        }
+
+        // Whatever the reason, never store an index that has less in it.
+        for (const {hash, height} of history) {
+          const id = hash.toString("hex");
+          if (height <= 0 || reverted.has(id)) continue;
+          const wtx = await copy.getTX(hash);
+          if (wtx && wtx.height > 0) continue;
+          throw new Error(`Rebuild failed for TX ${id}.`);
+        }
+
+        this._checkScan(scan);
+        await commit();
+        return skipped;
+      } finally {
+        unlock2();
+      }
+    } finally {
+      unlock1();
+    }
+  };
+
+  // A copy of a wallet whose TX index is empty and in memory, and a function
+  // that stores that index in place of the old one. Needs the txLock and the
+  // wallet's writeLock until then. Nothing that is done to the copy before that
+  // reaches the wallet, also not the addresses that hsd adds. The reverted TXs
+  // are the ones that are no longer in a block.
+  _copyWallet = async (wallet: any, reverted: any[]) => {
+    const prefix = layout.prefix.encode(wallet.wid);
+    const stored = new Map<string, Buffer>();
+    const names = new Set<string>();
+    const wdb = Object.create(this.wdb);
+    wdb.db = bdb.create({memory: true});
+    wdb.emit = () => {};
+    await wdb.db.open();
+
+    for (const tx of reverted) {
+      for (const {covenant} of tx.outputs) {
+        if (covenant.isName()) names.add(covenant.getHash(0).toString("hex"));
+      }
+    }
+
+    const b = wdb.db.batch();
+
+    await this.wdb.db
+      .iterator({...ALL_KEYS, values: true})
+      .each((key: Buffer, value: Buffer) => {
+        const isIndex = key[0] === prefix[0];
+        if (isIndex && !key.slice(0, prefix.length).equals(prefix)) return;
+        const type = isIndex ? key[prefix.length] : -1;
+        // Some come from the node, for names that no TX of ours is about. Not
+        // in the list, so commit only replaces the ones that were made again.
+        // The state of a name that a reverted TX was about is out of date.
+        if (type === NAME_STATES) {
+          const name = key.slice(prefix.length + 1).toString("hex");
+          if (!names.has(name)) return;
+        }
+        stored.set(key.toString("hex"), value);
+        if (!isIndex || type === BLINDS) b.put(key, value);
+      });
+
+    await b.write();
+
+    // The old index is in these as well. They are made again with the new one.
+    const b2 = wdb.db.batch();
+    await dropWids(wdb.db, b2, ["b", "o", "T", "N"], (id) => id === wallet.wid);
+    await b2.write();
+
+    const copy = Object.create(wallet);
+    copy.wdb = wdb;
+    copy.db = wdb.db;
+    copy.emit = () => {};
+    copy.txdb = new TXDB(wdb);
+    await copy.txdb.open(copy);
+    copy.txdb.emit = () => {};
+
+    const commit = async () => {
+      const b = this.wdb.db.batch();
+      const shared: Buffer[] = [];
+      const isShared = (key: Buffer) =>
+        SHARED_MAPS.includes(String.fromCharCode(key[0]));
+
+      await wdb.db
+        .iterator({...ALL_KEYS, values: true})
+        .each((key: Buffer, value: Buffer) => {
+          const id = key.toString("hex");
+          const old = stored.get(id);
+          stored.delete(id);
+          if (old && old.equals(value)) return;
+          if (isShared(key)) shared.push(key);
+          else b.put(key, value);
+        });
+
+      for (const id of stored.keys()) {
+        const key = Buffer.from(id, "hex");
+        if (isShared(key)) shared.push(key);
+        else b.del(key);
+      }
+
+      // Another wallet may have written to these since. Only change our part.
+      for (const key of shared) {
+        const [ours, all] = await Promise.all(
+          [wdb.db, this.wdb.db].map(async (db) => {
+            const value = await db.get(key);
+            return value ? MapRecord.decode(value) : new MapRecord();
+          })
+        );
+
+        if (ours.wids.has(wallet.wid)) all.add(wallet.wid);
+        else all.remove(wallet.wid);
+
+        if (all.wids.size) b.put(key, all.encode());
+        else b.del(key);
+      }
+
+      await b.write();
+    };
+
+    return {copy, commit};
   };
 
   stopRescan = async () => {
-    // Only arm the abort flag if there is something to abort. Setting it while
-    // idle left it latched, and the next sync to start read it and stopped
-    // immediately.
-    if (!this.rescanning) return;
-
-    // Only arm the flag. Clearing rescanning here reopened the guard while
-    // the scan was still inside a long address query, letting a second scan
-    // start alongside it; the running scan's own finally owns that flag.
-    this.forceStopRescan = true;
+    // Only the scan that is running now. Its own finally clears rescanning:
+    // doing that here let a second scan start while this one was still inside a
+    // long address query.
+    if (!this._scan) return;
+    this._scan.stopped = true;
     await this.pushState();
   };
 
@@ -3104,12 +3512,7 @@ class WalletService extends GenericService {
   // the two entry points cannot drop it under one another: checkForRescan
   // used to set it, call a fullRescan that set it again and cleared it in its
   // own finally, leaving the outer function running with the guard open.
-  _runFullRescan = async (start: number): Promise<string[]> => {
-    // Consume any stale stop request. shouldContinue only reads this at its
-    // check points, so a stop arriving while idle, or during a scan that
-    // finds nothing, was never consumed and aborted the NEXT scan instead.
-    this.forceStopRescan = false;
-
+  _runFullRescan = async (start: number, scan: Scan): Promise<string[]> => {
     // A scan can change what is true about any name, so let the node be
     // consulted again, and let a name that is still hidden say so again.
     this._reconciledNames.clear();
@@ -3117,30 +3520,65 @@ class WalletService extends GenericService {
 
     // Pinned, so switching wallets mid-scan cannot stamp the new wallet as
     // synced to tip on the strength of a scan of the old one.
-    const walletId = this.selectedID;
+    const {walletId} = scan;
     const gen = this._selectionGen;
 
     await this.pushShakeMessage("Start rescanning...");
     const latestBlockEnd = await this.exec("node", "getLatestBlock");
 
-    const changeTXs = await this.getAllChangeTXs(start, latestBlockEnd.height);
-    const receiveTXs = await this.getAllReceiveTXs(start, latestBlockEnd.height);
-    const transactions: any[] = receiveTXs.concat(changeTXs);
-    await this.wdb.watch();
-    const skipped = await this.insertTransactions(transactions);
+    const end = latestBlockEnd.height;
+    scan.tip = latestBlockEnd;
 
-    // A switch during the scan means some address windows came from another
-    // wallet, so it proves nothing about this one: do not mark it synced.
-    if (this._selectionGen !== gen) return skipped;
+    const wallet = await this.wdb.get(walletId);
+    const accounts = wallet.accountDepth;
+    let skipped: string[] = [];
 
-    // Persisted with the height it belongs to, so the header can still say
-    // so after a worker restart, when nothing new triggers another scan.
-    // Written first: if the worker dies between the two, the height is still
-    // old and the next check rescans instead of trusting a stale list.
-    this._skippedByWallet.set(walletId, skipped);
-    await put(this.store, `sync_skipped_${walletId}`, skipped);
-    await put(this.store, `latest_block_${walletId}`, latestBlockEnd);
-    return skipped;
+    for (let pass = 1; ; pass++) {
+      const found: any[] = [];
+
+      for (let i = 0; i < accounts; i++) {
+        for (const branch of ["change", "receive"] as const) {
+          found.push(
+            ...(await this._getBranchTXs(scan, wallet, i, branch, start, end))
+          );
+        }
+      }
+
+      await this.wdb.watch();
+
+      // A block can arrive between two requests. Its TXs wait for the next
+      // scan, or one could be inserted without another that it spends.
+      const transactions = found.filter(({height}) => height <= end);
+      await this._loadBlocks(scan, wallet, transactions);
+
+      skipped = (await this._needsRebuild(scan, wallet, transactions))
+        ? await this._rebuildIndex(scan, wallet, transactions)
+        : await this.insertTransactions(scan, wallet, transactions);
+
+      if (await this._isComplete(scan, wallet)) break;
+      if (pass === MAX_SCAN_PASSES) throw new Error("The sync does not end.");
+    }
+
+    const unlock = await this._lockScan(scan);
+
+    try {
+      // Another wallet was selected during the scan: do not mark it synced.
+      if (this._selectionGen !== gen) return skipped;
+
+      // Persisted with the height it belongs to, so the header can still say
+      // so after a worker restart, when nothing new triggers another scan.
+      // Written first: if the worker dies between the two, the height is still
+      // old and the next check rescans instead of trusting a stale list.
+      this._skippedByWallet.set(walletId, skipped);
+      await put(this.store, `sync_skipped_${walletId}`, skipped);
+      await put(this.store, `latest_block_${walletId}`, {
+        ...latestBlockEnd,
+        accounts,
+      });
+      return skipped;
+    } finally {
+      unlock();
+    }
   };
 
   _getSkipped = async (walletId: string): Promise<string[]> => {
@@ -3161,49 +3599,49 @@ class WalletService extends GenericService {
       return this._skippedByWallet.get(this.selectedID) || [];
     }
 
-    this.rescanning = true;
-
-    const walletId = this.selectedID;
+    const scan = this._startScan();
+    const {walletId} = scan;
     const gen = this._selectionGen;
     let skipped: string[] | null = null;
     let failed = false;
 
     try {
       await this.pushState();
-      skipped = await this._runFullRescan(start);
+      skipped = await this._runFullRescan(start, scan);
       return skipped;
     } catch (e: any) {
       // A user stop is not a failure; it leaves the last outcome standing.
       if (e?.message !== "rescan stopped.") failed = true;
       throw e;
     } finally {
-      this.rescanning = false;
-      this.forceStopRescan = false;
-      // A wallet switch during the scan leaves it unclear which wallet the
-      // result describes; record nothing and let the next check settle it.
-      if ((skipped || failed) && this._selectionGen === gen) {
-        this._syncStatus = {
-          walletId,
-          failed,
-          skipped: skipped ? skipped.length : 0,
-        };
+      // Unless it was ended, and the flag belongs to the next scan.
+      if (this._scan === scan) {
+        this._endScan();
+        // A wallet switch during the scan leaves it unclear which wallet the
+        // result describes; record nothing and let the next check settle it.
+        if ((skipped || failed) && this._selectionGen === gen) {
+          this._syncStatus = {
+            walletId,
+            failed,
+            skipped: skipped ? skipped.length : 0,
+          };
+        }
+        await this.pushState();
+        await this.pushShakeMessage("");
       }
-      await this.pushState();
-      await this.pushShakeMessage("");
     }
   };
 
   checkForRescan = async () => {
     if (!this.selectedID || this.rescanning || this.locked) return;
 
-    const walletId = this.selectedID;
+    const scan = this._startScan();
+    const {walletId} = scan;
     const gen = this._selectionGen;
     let didRescan = false;
     let failed = false;
     let stopped = false;
     let skipped: string[] = [];
-
-    this.rescanning = true;
 
     try {
       // Inside the try. pushState used to throw on the tip that a reset
@@ -3223,7 +3661,20 @@ class WalletService extends GenericService {
         `latest_block_${walletId}`
       );
 
-      if (latestBlockLast && latestBlockLast.height >= latestBlockNow.height) {
+      const wallet = await this.wdb.get(walletId);
+
+      // Another block at the same height is a reorg. A lower one can also be a
+      // node that is behind.
+      const isSynced =
+        latestBlockLast &&
+        (latestBlockLast.height > latestBlockNow.height ||
+          (latestBlockLast.height === latestBlockNow.height &&
+            latestBlockLast.hash === latestBlockNow.hash));
+
+      if (
+        isSynced &&
+        scannedAccounts(latestBlockLast) >= wallet.accountDepth
+      ) {
         // Nothing new to scan, so nothing has repaired an earlier failure
         // either — carry the last scan's casualties forward, if that scan was
         // of this wallet and not one the user has since switched away from.
@@ -3244,19 +3695,23 @@ class WalletService extends GenericService {
         // Set first: a scan that inserted transactions and then threw has
         // still changed what the lists should show.
         didRescan = true;
-        skipped = await this._runFullRescan(0);
+        skipped = await this._runFullRescan(0, scan);
       }
     } catch (e: any) {
       // A user-initiated stop unwinds through here as an exception; it is not
-      // a failure and should not be reported as one.
-      if (e?.message === "rescan stopped.") {
+      // a failure and should not be reported as one. Neither is a scan whose
+      // wallet was removed, or is no longer the one on screen.
+      if (e?.message === "rescan stopped." || this._selectionGen !== gen) {
         stopped = true;
       } else {
         console.error(e);
         failed = true;
       }
     } finally {
-      this.rescanning = false;
+      // If it was ended, the flag and the rest of this belong to the next scan.
+      if (this._scan !== scan) return;
+
+      this._endScan();
       // As in fullRescan: after a switch mid-check the scan may have run on
       // the other wallet, so the result is not recorded against either.
       if (!stopped && this._selectionGen === gen) {
@@ -3522,6 +3977,41 @@ class WalletService extends GenericService {
     return ledgerInputs;
   }
 
+  // IndexedDB fails a batch that has nothing in it, and hsd writes such batches,
+  // for example after adding a TX that pays none of our addresses.
+  _allowEmptyBatches = (db: any) => {
+    const {binding} = db;
+    const create = binding.batch;
+
+    binding.batch = (...args: any[]) => {
+      const b = create.apply(binding, args);
+      const write = b.write;
+      b.write = (callback: any) => {
+        if (b.ops.length) return write.call(b, callback);
+        Promise.resolve().then(() => callback());
+        return b;
+      };
+      return b;
+    };
+  };
+
+  // Before 0.3.3, removing a wallet left references to it behind. hsd fails
+  // every TX that touches one, also in a new wallet with the same seed.
+  _dropOrphans = async () => {
+    if (await get(this.store, "orphans_dropped")) return;
+
+    const wids = new Set<number>();
+    const b = this.wdb.db.batch();
+
+    await this.wdb.db
+      .iterator({gte: walletLayout.W.min(), lte: walletLayout.W.max()})
+      .each((key: Buffer) => wids.add(walletLayout.W.decode(key)[0]));
+
+    await dropWids(this.wdb.db, b, SHARED_MAPS, (wid) => !wids.has(wid));
+    await b.write();
+    await put(this.store, "orphans_dropped", true);
+  };
+
   async start() {
     this.network = Network.get(networkType);
 
@@ -3540,7 +4030,9 @@ class WalletService extends GenericService {
 
     this.wdb.on("error", (err: Error) => console.error("wdb error", err));
     await this.wdb.open();
+    this._allowEmptyBatches(this.wdb.db);
     await this.store.open();
+    await this._dropOrphans();
     await this._countRun();
 
     if (!this.selectedID) {
@@ -3608,6 +4100,71 @@ async function writeBackoff(state: BackoffState) {
   } catch (e) {
     console.error("Failed to store password backoff:", e);
   }
+}
+
+// Deletes the keys that match, all at once.
+async function deleteKeys(db: any, match: (key: Buffer) => boolean) {
+  const b = db.batch();
+
+  await db.iterator(ALL_KEYS).each((key: Buffer) => {
+    if (match(key)) b.del(key);
+  });
+
+  await b.write();
+}
+
+// Which wallets an address, a block, an outpoint, a pending TX or a name belongs
+// to. All wallets share these records, and hsd fails every TX that touches one
+// with a wallet it does not have.
+const SHARED_MAPS = ["p", "b", "o", "T", "N"];
+
+async function dropWids(
+  db: any,
+  b: any,
+  types: string[],
+  isGone: (wid: number) => boolean
+) {
+  for (const type of types) {
+    await db
+      .iterator({
+        gte: walletLayout[type].min(),
+        lte: walletLayout[type].max(),
+        values: true,
+      })
+      .each((key: Buffer, value: Buffer) => {
+        const map = MapRecord.decode(value);
+        const gone = ([...map.wids] as number[]).filter(isGone);
+        if (!gone.length) return;
+        for (const wid of gone) map.remove(wid);
+        if (map.wids.size) b.put(key, map.encode());
+        else b.del(key);
+      });
+  }
+}
+
+// The order of the chain, without duplicates. hsd does not keep the position of
+// a TX in its block (-1), so a TX also goes after the ones it spends.
+function sortByChain(transactions: any[]): any[] {
+  const byHash = new Map(transactions.map((tx) => [tx.hash, tx]));
+  const sorted: any[] = [];
+  const add = (tx: any) => {
+    if (!tx || !byHash.delete(tx.hash)) return;
+    for (const {prevout} of tx.inputs) {
+      add(byHash.get(prevout.hash.toString("hex")));
+    }
+    sorted.push(tx);
+  };
+
+  [...byHash.values()]
+    .sort((a, b) => a.height - b.height || a.index - b.index)
+    .forEach(add);
+
+  return sorted;
+}
+
+// How many accounts the last scan covered. Before 0.3.3 it was only the first.
+function scannedAccounts(latestBlock: any): number {
+  return latestBlock?.accounts || 1;
 }
 
 function mapOneTx(txOptions: any) {

@@ -98,7 +98,7 @@ export default class NodeService extends GenericService {
     // RPC is not exposed by every API host and 404s.)
     let time = result.mediantime;
     try {
-      const entry = await this.getBlockEntry(height);
+      const entry = await this.getBlockEntry(height, hash);
       if (entry?.time != null) {
         time = entry.time;
       }
@@ -302,9 +302,13 @@ export default class NodeService extends GenericService {
     });
   }
 
-  async getBlockEntry(height: number) {
+  // A reorg can replace the block at a height. With the hash that it should
+  // have, another one is not taken from the cache.
+  async getBlockEntry(height: number, hash?: string) {
     const cachedEntry = await get(this.store, `entry-${height}`);
-    if (cachedEntry) return cachedEntry;
+    if (cachedEntry && (!hash || cachedEntry.hash === hash)) {
+      return cachedEntry;
+    }
 
     const headers = await this.getHeaders();
 

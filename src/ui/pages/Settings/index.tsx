@@ -349,8 +349,8 @@ function WalletContent(): ReactElement {
       await postMessage({type: MessageTypes.RESET_WALLET});
       // Kick off the rescan after the reset returns (doing it inside reset
       // races with the wipe committing). Fire and forget; the home screen
-      // shows rescan progress.
-      postMessage({type: MessageTypes.FULL_RESCAN});
+      // shows rescan progress, and gets the new lists and balance at the end.
+      postMessage({type: MessageTypes.CHECK_FOR_RESCAN});
       setShowingResetModal(false);
       history.push("/");
     } catch (e: any) {
