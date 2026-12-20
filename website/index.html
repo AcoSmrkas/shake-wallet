@@ -265,6 +265,24 @@
 
         <article class="release">
             <div class="release__head">
+                <span class="release__version">0.3.3</span>
+                <time class="release__date" datetime="2026-12-20">December 20, 2026</time>
+            </div>
+            <ul class="release__notes">
+                <li>Sends and Rosen Bridge transfers no longer fail when the amount is close to your full balance.</li>
+                <li>A transaction spends from one account only. Sends use the account on screen, and sites use your default account.</li>
+                <li>If your default account can't cover the fee to reveal a bid, your other accounts add what's missing, so the bid isn't lost.</li>
+                <li>The wallet always shows the account that is really selected, with its own balance and address, also after you close and reopen it.</li>
+                <li>Editing a send before you confirm it keeps the same account, and Max uses that account's balance.</li>
+                <li>Sites can now read how much you can spend right now, without HNS locked in names and bids or mining rewards that are still too new to spend.</li>
+                <li>If you switch wallets while a transaction is being prepared, it is cancelled. It can no longer be paid by, or end up in, the other wallet.</li>
+                <li>Renaming an account, or giving its old name to a new one, no longer affects which account pays. A name that is already taken is refused with a message.</li>
+                <li>The setup screens have even spacing and the same back arrow everywhere, and Back on a name's page works when you click the word.</li>
+            </ul>
+        </article>
+
+        <article class="release">
+            <div class="release__head">
                 <span class="release__version">0.3.2</span>
                 <time class="release__date" datetime="2026-12-06">December 6, 2026</time>
             </div>
