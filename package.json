@@ -1,6 +1,6 @@
 {
     "name": "shake-wallet",
-    "version": "0.3.2",
+    "version": "0.3.3",
     "description": "Chrome Extension for Handshake",
     "main": "index.js",
     "sideEffects": [
